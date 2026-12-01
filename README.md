@@ -2,10 +2,12 @@
 
 # AuthRail Python
 
-AuthRail helps organisations control what connected AI agents may do and
-understand what happened when they acted. In the workspace, you describe an
-action, publish rules for it and review the decisions and completion reports.
-Those rules are called **Rails**.
+AuthRail helps organisations understand, govern and control what their AI systems do.
+Gain visibility into AI operations, define rules using organisational policies,
+control which actions AI systems can take, and require human approval for sensitive
+decisions.
+
+Published rules are called **Rails**.
 
 This SDK connects a Python function to those Rails. For example, you can wrap an
 invoice reader so each agent request and returned invoice are checked by a
