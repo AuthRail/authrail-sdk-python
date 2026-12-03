@@ -9,7 +9,7 @@ on:
         default: '0.1.1'
         type: string
       publish:
-        description: 'Publish after checks (requires matching tag and publisher setup)'
+        description: 'Publish the verified CI artifact (requires matching tag and publisher setup)'
         required: true
         default: false
         type: boolean
@@ -26,9 +26,14 @@ jobs:
     if: github.ref == 'refs/heads/main' && github.repository == 'AuthRail/authrail-sdk-python'
     runs-on: ubuntu-latest
     timeout-minutes: 5
+    permissions:
+      contents: read
+      actions: read
     outputs:
       sha: ${{ steps.verify.outputs.sha }}
       version: ${{ steps.verify.outputs.version }}
+      ci-run-id: ${{ steps.ci.outputs.run-id }}
+      ci-run-attempt: ${{ steps.ci.outputs.run-attempt }}
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
@@ -58,32 +63,48 @@ jobs:
           with open(os.environ['GITHUB_OUTPUT'], 'a') as output:
               output.write(f'sha={sha}\nversion={version}\n')
           PYCODE
-
-  checks:
-    needs: prepare
-    uses: ./.github/workflows/ci.yml
+      - name: Require successful push verification for this exact main commit
+        id: ci
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          RELEASE_SHA: ${{ steps.verify.outputs.sha }}
+        run: |
+          set -Eeuo pipefail
+          run=$(gh api --method GET "repos/$GH_REPO/actions/workflows/ci.yml/runs" \
+            -f event=push -f branch=main -f head_sha="$RELEASE_SHA" -f per_page=100 \
+            --jq '.workflow_runs | sort_by(.run_number) | last')
+          if ! jq -e --arg sha "$RELEASE_SHA" --arg repo "$GH_REPO" \
+            '. != null and .event == "push" and .head_branch == "main" and .head_sha == $sha and .head_repository.full_name == $repo and .status == "completed" and .conclusion == "success"' <<<"$run" >/dev/null; then
+            echo "The latest push CI run for this exact main commit must finish successfully before release." >&2
+            exit 1
+          fi
+          echo "run-id=$(jq -r .id <<<"$run")" >> "$GITHUB_OUTPUT"
+          echo "run-attempt=$(jq -r .run_attempt <<<"$run")" >> "$GITHUB_OUTPUT"
 
   package:
-    needs: [prepare, checks]
+    needs: prepare
     runs-on: ubuntu-latest
     timeout-minutes: 10
+    permissions:
+      contents: read
+      actions: read
     steps:
-      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+      - name: Download the candidate from the successful push CI run
+        uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7
         with:
-          ref: ${{ needs.prepare.outputs.sha }}
-          persist-credentials: false
-      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
-        with:
-          python-version: '3.11'
-      - run: python -m pip install 'build>=1.2,<2' 'twine>=6,<7'
-      - run: python -m build
-      - run: python -m twine check --strict dist/*
-      - run: python verification/check_package.py
-      - name: Preserve the checked distributions
+          name: release-package-${{ needs.prepare.outputs.ci-run-attempt }}
+          path: release
+          run-id: ${{ needs.prepare.outputs.ci-run-id }}
+          github-token: ${{ github.token }}
+      - name: Verify candidate integrity and source identity
+        working-directory: release
+        env:
+          RELEASE_SHA: ${{ needs.prepare.outputs.sha }}
         run: |
-          mv dist release
-          cd release
-          sha256sum *.whl *.tar.gz > SHA256SUMS
+          set -Eeuo pipefail
+          sha256sum -c SHA256SUMS
+          test "$(cat SOURCE_SHA)" = "$RELEASE_SHA"
       - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
         with:
           name: release-package
@@ -111,7 +132,7 @@ jobs:
         working-directory: release
         run: |
           sha256sum -c SHA256SUMS
-          rm SHA256SUMS
+          rm SHA256SUMS SOURCE_SHA
       - name: Publish using PyPI trusted publishing
         uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086 # release/v1
         with:

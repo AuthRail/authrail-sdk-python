@@ -1,11 +1,8 @@
 name: SDK CI
 
 on:
-  workflow_call:
-  pull_request:
   push:
     branches: [main, feat/runtime-observe-adapter]
-  workflow_dispatch:
 
 permissions:
   contents: read
@@ -36,6 +33,21 @@ jobs:
       - run: python -m twine check --strict dist/*
       - name: Test wheel and source distribution outside checkout
         run: python verification/check_package.py
+      - name: Preserve verified release candidate
+        if: github.ref == 'refs/heads/main' && matrix.python == '3.11'
+        run: |
+          mkdir release
+          cp dist/*.whl dist/*.tar.gz release/
+          printf '%s\n' "$GITHUB_SHA" > release/SOURCE_SHA
+          cd release
+          sha256sum *.whl *.tar.gz SOURCE_SHA > SHA256SUMS
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
+        if: github.ref == 'refs/heads/main' && matrix.python == '3.11'
+        with:
+          name: release-package-${{ github.run_attempt }}
+          path: release/
+          if-no-files-found: error
+          retention-days: 14
 
   sidecar:
     name: Python real-sidecar compatibility

@@ -480,8 +480,8 @@ server, read tenant credentials or mutate a database.
 
 ### Continuous integration
 
-Pull requests and pushes to main and the existing feature branch run SDK CI on
-Python 3.11–3.14. It checks lint, types, tests and distribution metadata, then
+Pushes to main and the existing feature branch run SDK CI on
+Python 3.11–3.14. Pull requests do not trigger another run. It checks lint, types, tests and distribution metadata, then
 installs both the wheel and source package in separate environments and reruns
 the tests outside the checkout. Run `python verification/check_package.py` after
 `python -m build` to check those installations locally. Use a clean `dist`
