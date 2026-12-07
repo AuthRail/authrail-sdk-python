@@ -126,3 +126,13 @@ migration disables the unversioned protocol before freeing its histories; it is
 never an automatic admission side effect. The journal belongs to one sidecar
 instance. Existing central Action/attempt and evidence owners retain recovery;
 these methods do not supply shared storage between replicas.
+
+## Connection identity
+
+Async client factories obtain IDs from adapter-authenticated loopback
+`GET /integration-operations`. The reply must describe a current unexpired verified
+configuration. Response size and duration are bounded, proxies and redirects are
+disabled, and the resolved identity is retained for signing all checks. The
+factory owns one HTTP client and closes it if resolution fails. Existing explicit-ID
+constructors keep their current behavior. Private keys remain in the application;
+deployment credentials remain in the sidecar.

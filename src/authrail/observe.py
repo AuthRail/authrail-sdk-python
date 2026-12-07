@@ -11,7 +11,7 @@ import uuid
 import weakref
 from collections.abc import Awaitable, Callable, Sequence
 from types import TracebackType
-from typing import TypeVar, cast
+from typing import Self, TypeVar, cast
 from urllib.parse import urlsplit
 
 import httpx
@@ -70,6 +70,57 @@ class AsyncObserveClient:
         transport: httpx.AsyncBaseTransport | None = None,
         data_sources: Sequence[DataSourceBinding] | None = None,
     ) -> None:
+        if not _matches(_UUID, organisation_id) or not _matches(_UUID, deployment_id):
+            raise AuthRailError("Invalid local sidecar deployment identity")
+        self._initialise_connection(
+            sidecar_url=sidecar_url,
+            adapter_token=adapter_token,
+            executor_private_key=executor_private_key,
+            transport=transport,
+            data_sources=data_sources,
+        )
+        self._organisation_id = organisation_id
+        self._deployment_id = deployment_id
+
+    @classmethod
+    async def connect(
+        cls,
+        *,
+        sidecar_url: str,
+        adapter_token: str,
+        executor_private_key: bytes | Ed25519PrivateKey,
+        transport: httpx.AsyncBaseTransport | None = None,
+        data_sources: Sequence[DataSourceBinding] | None = None,
+    ) -> Self:
+        """Bind identity from the local sidecar's current verified Rails."""
+        from ._connection import sidecar_identity
+
+        client = cls.__new__(cls)
+        client._initialise_connection(
+            sidecar_url=sidecar_url,
+            adapter_token=adapter_token,
+            executor_private_key=executor_private_key,
+            transport=transport,
+            data_sources=data_sources,
+        )
+        try:
+            client._organisation_id, client._deployment_id = await sidecar_identity(
+                client._http, client._endpoint, client._token
+            )
+        except BaseException:
+            await client.aclose()
+            raise
+        return client
+
+    def _initialise_connection(
+        self,
+        *,
+        sidecar_url: str,
+        adapter_token: str,
+        executor_private_key: bytes | Ed25519PrivateKey,
+        transport: httpx.AsyncBaseTransport | None,
+        data_sources: Sequence[DataSourceBinding] | None,
+    ) -> None:
         try:
             url = urlsplit(sidecar_url)
             port = url.port
@@ -87,8 +138,6 @@ class AsyncObserveClient:
                 and not any(c.isspace() or ord(c) < 32 for c in sidecar_url)
                 and _matches(_REF, adapter_token)
                 and len(adapter_token) >= 32
-                and _matches(_UUID, organisation_id)
-                and _matches(_UUID, deployment_id)
             )
             if not valid:
                 raise ValueError("configuration")
@@ -105,8 +154,6 @@ class AsyncObserveClient:
         self._data_sources = registered_data_sources(data_sources)
         self._endpoint = sidecar_url.rstrip("/")
         self._token = adapter_token
-        self._organisation_id = organisation_id
-        self._deployment_id = deployment_id
         self._private = private
         # Never send a local adapter credential through an environment proxy or a redirect.
         self._http = httpx.AsyncClient(

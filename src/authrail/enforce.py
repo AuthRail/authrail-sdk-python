@@ -11,7 +11,7 @@ from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass, field
 from datetime import datetime
 from types import TracebackType
-from typing import Literal, cast
+from typing import Literal, Self, cast
 from urllib.parse import urlencode
 from uuid import uuid4
 
@@ -303,6 +303,35 @@ class AsyncEnforceClient:
         self._pending: weakref.WeakKeyDictionary[
             EnforceBlockedError, tuple[ApprovalContinuation, Executor]
         ] = weakref.WeakKeyDictionary()
+
+    @classmethod
+    async def connect(
+        cls,
+        *,
+        sidecar_url: str,
+        adapter_token: str,
+        executor_private_key: bytes | Ed25519PrivateKey,
+        transport: httpx.AsyncBaseTransport | None = None,
+        guard_handlers: Sequence[GuardHandler] | None = None,
+        data_sources: Sequence[DataSourceBinding] | None = None,
+    ) -> Self:
+        """Bind identity from the local sidecar's current verified Rails."""
+        handlers = registered_handlers(guard_handlers)
+        sidecar = await AsyncObserveClient.connect(
+            sidecar_url=sidecar_url,
+            adapter_token=adapter_token,
+            executor_private_key=executor_private_key,
+            transport=transport,
+            data_sources=data_sources,
+        )
+        client = cls.__new__(cls)
+        client._sidecar = sidecar
+        client._organisation_id = sidecar._organisation_id
+        client._deployment_id = sidecar._deployment_id
+        client._guard_processing = True
+        client._handlers = handlers
+        client._pending = weakref.WeakKeyDictionary()
+        return client
 
     async def admit_trajectory_session(
         self, principal_id: str, session_id: str

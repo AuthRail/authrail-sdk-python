@@ -92,6 +92,29 @@ Follow [Verify a source change](#verify-a-source-change) before submitting chang
 
 </details>
 
+## Connect without entering IDs (repository source)
+
+Current source adds `await AsyncObserveClient.connect(...)` and
+`await AsyncEnforceClient.connect(...)`. Supply the loopback sidecar address,
+local adapter token and application private key. The factory obtains the
+organisation/deployment identity from the sidecar's authenticated, current verified
+Rails and binds it into signed checks. No deployment token or private key is sent
+to this local identity endpoint. Connection fails if the sidecar has no valid rules.
+
+```python
+client = await AsyncObserveClient.connect(
+    sidecar_url="http://127.0.0.1:7078",
+    adapter_token=os.environ["AUTHRAIL_ADAPTER_TOKEN"],
+    executor_private_key=private_key_pem,
+)
+async with client:
+    # Use the normal observe/enforce operations here.
+    ...
+```
+
+This factory is not in published SDK 0.1.1. Explicit-ID constructors remain
+supported for existing integrations.
+
 ## Observe a function
 
 This example reads a local invoice file without contacting a provider.
