@@ -136,3 +136,13 @@ disabled, and the resolved identity is retained for signing all checks. The
 factory owns one HTTP client and closes it if resolution fails. Existing explicit-ID
 constructors keep their current behavior. Private keys remain in the application;
 deployment credentials remain in the sidecar.
+
+### Targeted Guard redaction
+
+Version-pinned v2 processors replace detected sensitive spans and preserve
+surrounding text. Selected credential, email and payment-card categories can
+share one exact-target processor. A recognised unterminated private-key block is
+removed through the end of the selected text. Reserved identities cannot be
+replaced by caller handlers. Existing v1 whole-field processors retain their
+original semantics. The sidecar's exact operation/phase plan still owns which
+content may change and what evidence is required.

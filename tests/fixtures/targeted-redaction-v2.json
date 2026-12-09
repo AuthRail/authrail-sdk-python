@@ -1,0 +1,72 @@
+[
+  {
+    "text": "Contact jane@example.com about this refund.",
+    "mask": 2,
+    "expected": "Contact [REDACTED] about this refund."
+  },
+  {
+    "text": "\ud83d\ude42 jane@example.com, then john@example.org!",
+    "mask": 2,
+    "expected": "\ud83d\ude42 [REDACTED], then [REDACTED]!"
+  },
+  {
+    "text": "Card 4242-4242-4242-4242, thanks.",
+    "mask": 4,
+    "expected": "Card [REDACTED], thanks."
+  },
+  {
+    "text": "Card 4111111111111112, thanks.",
+    "mask": 4,
+    "expected": "Card 4111111111111112, thanks."
+  },
+  {
+    "text": "Use jane@example.com and 4242424242424242.",
+    "mask": 6,
+    "expected": "Use [REDACTED] and [REDACTED]."
+  },
+  {
+    "text": "Email jane@example.com; card 4242424242424242.",
+    "mask": 2,
+    "expected": "Email [REDACTED]; card 4242424242424242."
+  },
+  {
+    "text": "Email jane@example.com; card 4242424242424242.",
+    "mask": 4,
+    "expected": "Email jane@example.com; card [REDACTED]."
+  },
+  {
+    "text": "Before -----BEGIN PRIVATE KEY-----\nsecret\n-----END PRIVATE KEY----- after",
+    "mask": 1,
+    "expected": "Before [REDACTED] after"
+  },
+  {
+    "text": "Before -----BEGIN PRIVATE KEY-----\nsecret\nunterminated",
+    "mask": 1,
+    "expected": "Before [REDACTED]"
+  },
+  {
+    "text": "Token ghp_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa after.",
+    "mask": 1,
+    "expected": "Token [REDACTED] after."
+  },
+  {
+    "text": "Token xghp_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa after.",
+    "mask": 1,
+    "expected": "Token xghp_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa after."
+  },
+  {
+    "text": "a..b@example.com is not a supported address.",
+    "mask": 2,
+    "expected": "a..b@example.com is not a supported address."
+  },
+  {
+    "text": "No sensitive content.",
+    "mask": 7,
+    "expected": "No sensitive content."
+  },
+  {
+    "text": "X ghp_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa@example.com end",
+    "mask": 3,
+    "expected": "X [REDACTED] end"
+  }
+]

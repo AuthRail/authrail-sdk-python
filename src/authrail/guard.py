@@ -11,7 +11,9 @@ from dataclasses import dataclass, field
 from typing import Literal, cast
 
 from ._async import with_deadline
+from ._expanded_redaction import VERSIONS_V3, redact_targeted_v3
 from ._protocol import MAX_VALUE, canonical, parse_object, snapshot
+from ._targeted_redaction import VERSIONS, redact_targeted_v2
 from .observe import _UUID, _matches
 from .types import AuthRailError, JSONObject, JSONValue, Phase
 
@@ -57,8 +59,12 @@ def _email_address_v1(text: str) -> bool:
         candidate = match.group()
         local, domain = candidate.split("@")
         last = domain.rsplit(".", 1)[-1]
-        if (len(candidate) <= 254 and ".." not in local and not local.endswith(".")
-                and re.fullmatch(r"[A-Za-z]{2,63}", last)):
+        if (
+            len(candidate) <= 254
+            and ".." not in local
+            and not local.endswith(".")
+            and re.fullmatch(r"[A-Za-z]{2,63}", last)
+        ):
             return True
     return False
 
@@ -103,6 +109,13 @@ class GuardHandler:
     process: Callable[[str], str | Awaitable[str]] = field(repr=False)
 
 
+def _targeted_processor(mask: int, expanded: bool = False) -> Callable[[str], str]:
+    def process(text: str) -> str:
+        return redact_targeted_v3(text, mask) if expanded else redact_targeted_v2(text, mask)
+
+    return process
+
+
 def registered_handlers(
     handlers: Sequence[GuardHandler] | None,
 ) -> dict[tuple[str, str, str], GuardHandler]:
@@ -112,16 +125,37 @@ def registered_handlers(
         kind="sanitize",
         process=_redact_credentials,
     )
-    builtins = [builtin,
-        GuardHandler(id="authrail_redact_email_v1",
-                     version="9773bce1f804773de4e773f4fedbc3f8a15785d26e70e49ad7b600eb631ea49d",
-                     kind="sanitize", process=_redact_email),
-        GuardHandler(id="authrail_redact_payment_card_v1",
-                     version="01c828b26465d66ad89cb6a350c82d9afa1d8673ee8e167acfc33bde27c1535b",
-                     kind="sanitize", process=_redact_payment_card),
-        GuardHandler(id="authrail_withhold_field_v1",
-                     version="3ebd6aaea66cbd30459938a624b0f74d6bea612e28d6638273a67145b2fe5555",
-                     kind="sanitize", process=_withhold_field),
+    builtins = [
+        builtin,
+        *(
+            GuardHandler(
+                id=key,
+                version=version,
+                kind="sanitize",
+                process=_targeted_processor(
+                    int(key[-1]), key.startswith("authrail_redact_text_v3_")
+                ),
+            )
+            for key, version in {**VERSIONS, **VERSIONS_V3}.items()
+        ),
+        GuardHandler(
+            id="authrail_redact_email_v1",
+            version="9773bce1f804773de4e773f4fedbc3f8a15785d26e70e49ad7b600eb631ea49d",
+            kind="sanitize",
+            process=_redact_email,
+        ),
+        GuardHandler(
+            id="authrail_redact_payment_card_v1",
+            version="01c828b26465d66ad89cb6a350c82d9afa1d8673ee8e167acfc33bde27c1535b",
+            kind="sanitize",
+            process=_redact_payment_card,
+        ),
+        GuardHandler(
+            id="authrail_withhold_field_v1",
+            version="3ebd6aaea66cbd30459938a624b0f74d6bea612e28d6638273a67145b2fe5555",
+            kind="sanitize",
+            process=_withhold_field,
+        ),
     ]
     registered: dict[tuple[str, str, str], GuardHandler] = {
         (item.id, item.version, item.kind): item for item in builtins
