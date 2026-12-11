@@ -355,7 +355,12 @@ class CombinedTransport(DataTransport):
                 value["sequence"] = 2
             return httpx.Response(200, json=value)
         if path == "/contextual-requirements":
-            value = contextual_plan(request.url.params["phase"], enabled=self.contextual)
+            value = contextual_plan(
+                json.loads(request.content)["phase"]
+                if request.method == "POST"
+                else request.url.params["phase"],
+                enabled=self.contextual,
+            )
             value["sequence"] = 1
             return httpx.Response(200, json=value)
         if path == "/contextual-readings":

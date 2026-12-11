@@ -338,6 +338,20 @@ class AsyncObserveClient:
             "signature": base64.urlsafe_b64encode(signature).rstrip(b"=").decode("ascii"),
         }
 
+    def _contextual_preflight(
+        self, call: PreparedCall, phase: Phase, result: object, expected_bundle: JSONObject | None
+    ) -> JSONObject:
+        body = call.as_dict()
+        body["formatVersion"] = 1
+        body["phase"] = phase
+        body["identityProof"] = self._proof(call, phase, result, int(time.time()))
+        if expected_bundle:
+            body["expectedBundle"] = expected_bundle
+        if phase == "tool_result":
+            body["result"] = cast(JSONObject, result)
+            body.pop("reviewSummary", None)
+        return body
+
     async def evaluate(
         self,
         call: PreparedCall,
@@ -393,6 +407,7 @@ class AsyncObserveClient:
             phase=phase,
             result=result,
             expected_bundle=expected_bundle,
+            evaluation=self._contextual_preflight(call, phase, result, expected_bundle),
         )
         if has_managed_requirements and findings:
             # Interpretation can outlast a one-second source freshness window. Refresh once,
@@ -420,6 +435,7 @@ class AsyncObserveClient:
                     phase=phase,
                     result=result,
                     expected_bundle=expected_bundle,
+                    evaluation=self._contextual_preflight(call, phase, result, expected_bundle),
                 )
         body = call.as_dict()
         if expected_bundle:

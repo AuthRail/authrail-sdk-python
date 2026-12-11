@@ -36,7 +36,7 @@ class LegacySidecarTransport(httpx.AsyncBaseTransport):
         self.transport = transport
 
     async def handle_async_request(self, request):
-        if request.method == "GET" and request.url.path == "/contextual-requirements":
+        if request.url.path == "/contextual-requirements":
             return httpx.Response(404)
         return await self.transport.handle_async_request(request)
 

@@ -100,7 +100,14 @@ class ContextualTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(request.headers["Authorization"], "Bearer " + "c" * 32)
             self.assertEqual(request.url.host, "127.0.0.1")
             if request.url.path == "/contextual-requirements":
-                return httpx.Response(200, json=plan(request.url.params["phase"]))
+                return httpx.Response(
+                    200,
+                    json=plan(
+                        json.loads(request.content)["phase"]
+                        if request.method == "POST"
+                        else request.url.params["phase"]
+                    ),
+                )
             value = json.loads(request.content)
             if request.url.path == "/contextual-readings":
                 readings.append(value)
@@ -288,12 +295,65 @@ class ContextualTests(unittest.IsolatedAsyncioTestCase):
             async with client(transport) as sdk:
                 original = sdk.prepare(operation(), {"document": "[removed]"})
                 body = original.as_dict()
-                body["guardEvidence"] = [{
-                    "phase": "tool_call", "bundleId": RAIL if stale else BUNDLE,
-                    "kind": "sanitize", "handlerId": "redact", "handlerVersion": "a" * 64,
-                    "target": {"root": "arguments", "path": ["document"]},
-                    "outputSha256": hashlib.sha256(canonical("[removed]").encode()).hexdigest(),
-                }]
+                body["guardEvidence"] = [
+                    {
+                        "phase": "tool_call",
+                        "bundleId": RAIL if stale else BUNDLE,
+                        "kind": "sanitize",
+                        "handlerId": "redact",
+                        "handlerVersion": "a" * 64,
+                        "target": {"root": "arguments", "path": ["document"]},
+                        "outputSha256": hashlib.sha256(canonical("[removed]").encode()).hexdigest(),
+                    }
+                ]
                 call = PreparedCall(original.request_id, original.action_key, None, snapshot(body))
                 await sdk.evaluate(call, "tool_result", {})
             self.assertEqual(len(readings), 0 if stale else 1)
+
+    async def test_v2_preflight_gates_fallback_and_transport_omits_assessment(self):
+        for eligible in (False, True):
+            readings = []
+            preflights = []
+
+            def transport(request, eligible=eligible, preflights=preflights, readings=readings):
+                self.assertEqual(request.method, "POST")
+                value = json.loads(request.content)
+                if request.url.path == "/contextual-requirements":
+                    preflights.append(value)
+                    self.assertIn("identityProof", value)
+                    self.assertNotIn("contextualFindings", value)
+                    self.assertEqual(request.headers["Idempotency-Key"], "invoice-123")
+                    selected = {
+                        **plan("tool_call"),
+                        "formatVersion": 2,
+                        "requirements": [
+                            {
+                                "railVersionId": RAIL,
+                                "phase": "tool_call",
+                                "fields": [{"root": "arguments", "path": ["document"]}],
+                            }
+                        ]
+                        if eligible
+                        else [],
+                    }
+                    return httpx.Response(200, json=selected)
+                if request.url.path == "/contextual-readings":
+                    readings.append(value)
+                    self.assertEqual(value["formatVersion"], 2)
+                    self.assertNotIn("assessmentId", value)
+                    self.assertEqual(
+                        json.loads(base64.urlsafe_b64decode(value["material"] + "==")),
+                        ["Reviewed <text> & context"],
+                    )
+                    return httpx.Response(200, json=ENVELOPE)
+                return decision(request)
+
+            async with client(transport) as sdk:
+                await sdk.evaluate(
+                    sdk.prepare(
+                        operation(), {"document": "Reviewed <text> & context", "secret": "local"}
+                    ),
+                    "tool_call",
+                )
+            self.assertEqual(len(preflights), 1)
+            self.assertEqual(len(readings), 1 if eligible else 0)

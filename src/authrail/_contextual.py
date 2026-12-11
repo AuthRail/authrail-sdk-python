@@ -15,7 +15,13 @@ from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 
 from ._http import response_object
-from ._protocol import ConfigurationChangedError, canonical, encode_input, snapshot
+from ._protocol import (
+    MAX_EVALUATION_REQUEST,
+    ConfigurationChangedError,
+    canonical,
+    encode_input,
+    snapshot,
+)
 from .types import AuthRailError, JSONObject, JSONValue, Phase, PreparedCall
 
 _UUID = re.compile(r"[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}\Z")
@@ -121,31 +127,43 @@ async def read_contextual(
     phase: Phase,
     result: object,
     expected_bundle: JSONObject | None = None,
+    evaluation: JSONObject | None = None,
 ) -> list[JSONValue]:
     """A missing finding stays missing; this integration never fabricates a rule answer."""
     body = call.as_dict()
     query = urlencode({"operationVersionId": body["operationVersionId"], "phase": phase})
-    headers = {"Authorization": "Bearer " + token}
+    headers = {"Authorization": "Bearer " + token, "Idempotency-Key": call.action_key}
     if call.traceparent:
         headers["traceparent"] = call.traceparent
+    if evaluation is not None and len(canonical(evaluation).encode()) > MAX_EVALUATION_REQUEST:
+        raise AuthRailError("Evaluation request exceeds its size limit")
+    requests: list[tuple[str, str, JSONObject | None]] = [
+        ("GET", endpoint + "/contextual-requirements?" + query, None)
+    ]
+    if evaluation is not None:
+        requests.insert(0, ("POST", endpoint + "/contextual-requirements", evaluation))
+    plan: JSONObject = {}
     try:
-        async with (
-            asyncio.timeout(4),
-            http.stream(
-                "GET", endpoint + "/contextual-requirements?" + query, headers=headers, timeout=4
-            ) as response,
-        ):
-            # Older runtimes cannot satisfy contextual rules, but still evaluate ordinary Rails.
-            if response.status_code == 404:
-                return []
-            if response.status_code != 200:
-                raise AuthRailError("Contextual requirements are unavailable")
-            plan = await response_object(response, 128 * 1024)
+        async with asyncio.timeout(4):
+            for index, (method, url, value) in enumerate(requests):
+                async with http.stream(
+                    method, url, headers=headers, json=value, timeout=4
+                ) as response:
+                    if response.status_code in (404, 405) and index + 1 < len(requests):
+                        continue
+                    if response.status_code == 404:
+                        return []
+                    if response.status_code == 409:
+                        raise ConfigurationChangedError()
+                    if response.status_code != 200:
+                        raise AuthRailError("Contextual requirements are unavailable")
+                    plan = await response_object(response, 128 * 1024)
+                    break
     except (httpx.HTTPError, TimeoutError):
         raise AuthRailError("Contextual requirements are unavailable") from None
     requirements = plan.get("requirements")
     if (
-        plan.get("formatVersion") != 1
+        plan.get("formatVersion") not in (1, 2)
         or plan.get("operationVersionId") != body["operationVersionId"]
         or plan.get("phase") != phase
         or type(requirements) is not list
@@ -185,12 +203,18 @@ async def read_contextual(
             requirement.get("railVersionId"), _UUID
         ):
             raise AuthRailError("Invalid contextual requirement")
-        assessment = requirement.get("assessment")
+        fallback = plan.get("formatVersion") == 2 and "assessment" not in requirement
+        assessment = (
+            {"id": "", "phase": requirement.get("phase"), "fields": requirement.get("fields")}
+            if fallback
+            else requirement.get("assessment")
+        )
         if type(assessment) is not dict:
             raise AuthRailError("Invalid contextual assessment")
         fields = assessment.get("fields")
         if (
-            not _identifier(assessment.get("id"), _NAME)
+            (not fallback and not _identifier(assessment.get("id"), _NAME))
+            or (fallback and assessment.get("phase") != phase)
             or assessment.get("phase") not in ("tool_call", "tool_result")
             or type(fields) is not list
             or not 1 <= len(fields) <= 4
@@ -208,12 +232,14 @@ async def read_contextual(
             continue
         now = int(time.time())
         statement: JSONObject = {
-            "type": "authrail.contextual.request.v1",
+            "type": "authrail.contextual.request.v2"
+            if fallback
+            else "authrail.contextual.request.v1",
             "organisationId": organisation_id,
             "deploymentId": deployment_id,
             "bundleId": plan["bundleId"],
             "railVersionId": requirement["railVersionId"],
-            "assessmentId": assessment["id"],
+            **({"assessmentId": assessment["id"]} if not fallback else {}),
             "operationVersionId": body["operationVersionId"],
             "requestId": call.request_id,
             "phase": phase,
@@ -225,7 +251,7 @@ async def read_contextual(
             "expiresAt": now + 30,
         }
         request: JSONObject = {
-            "formatVersion": 1,
+            "formatVersion": 2 if fallback else 1,
             **{
                 key: statement[key]
                 for key in (
@@ -238,6 +264,7 @@ async def read_contextual(
                     "inputSha256",
                     "attributionSha256",
                 )
+                if key in statement
             },
             "material": base64.urlsafe_b64encode(material).rstrip(b"=").decode(),
             "keySha256": key_digest,
