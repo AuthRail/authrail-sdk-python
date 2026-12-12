@@ -30,7 +30,7 @@ SOURCE = "77777777-7777-4777-8777-777777777777"
 def contract():
     return {
         "formatVersion": 4,
-        "kind": "sdk",
+        "kind": "customer_api",
         "sourceIdentity": "billing.read",
         "accountBoundary": "account_1",
         "lookup": "invoice.read",
@@ -106,7 +106,7 @@ class DataSourceTests(unittest.IsolatedAsyncioTestCase):
 
         return DataSourceBinding(
             source_version_id=SOURCE,
-            kind="sdk",
+            kind="customer_api",
             source_identity="billing.read",
             account_boundary="other" if wrong_account else "account_1",
             lookup="invoice.read",
@@ -216,7 +216,7 @@ class DataSourceTests(unittest.IsolatedAsyncioTestCase):
         bindings = [
             DataSourceBinding(
                 source_version_id=source_id,
-                kind="sdk",
+                kind="customer_api",
                 source_identity="billing.read",
                 account_boundary="account_1",
                 lookup="invoice.read",

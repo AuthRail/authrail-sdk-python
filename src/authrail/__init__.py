@@ -18,6 +18,7 @@ from .enforce import (
     ExecutionCheckpoint,
     ExecutionContext,
     ExecutionReceipt,
+    ReleasedResultCheckpoint,
 )
 from .facts import (
     CustomerReadResult,
@@ -72,6 +73,7 @@ __all__ = [
     "EnforceOutcomeUnknownError",
     "EnforceResult",
     "ExecutionCheckpoint",
+    "ReleasedResultCheckpoint",
     "ExecutionContext",
     "ExecutionReceipt",
     "AsyncObserveClient",

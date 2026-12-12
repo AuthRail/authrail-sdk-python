@@ -271,6 +271,7 @@ class EnforceTests(unittest.IsolatedAsyncioTestCase):
     async def test_checkpoint_persists_exact_recovery_before_start(self):
         transport = Transport()
         checkpoints = []
+        released = []
         async with client(transport) as sdk:
 
             async def checkpoint(context):
@@ -285,13 +286,24 @@ class EnforceTests(unittest.IsolatedAsyncioTestCase):
                 self.assertTrue(transport.started)
                 return {"status": "paid"}
 
+            async def save_released(context, value):
+                self.assertEqual(checkpoints, [context])
+                self.assertEqual(value, {"status": "paid"})
+                self.assertTrue(any(
+                    path == "/evaluate" and body.get("phase") == "tool_result"
+                    for path, body in transport.requests
+                ))
+                released.append((context, value))
+
             result = await sdk.enforce(
-                operation(), {"amount": 80}, execute, execution_checkpoint=checkpoint
+                operation(), {"amount": 80}, execute,
+                execution_checkpoint=checkpoint, released_result_checkpoint=save_released,
             )
             # A later call on the same client must not inherit this request's save hook.
             with self.assertRaises(EnforceOutcomeUnknownError):
                 await sdk.enforce(operation(), {"amount": 80}, execute)
         self.assertEqual(checkpoints, [result.execution])
+        self.assertEqual(released, [(result.execution, {"status": "paid"})])
 
     async def test_checkpoint_failure_or_cancellation_withholds_start(self):
         for failure in [RuntimeError("private storage failure"), asyncio.CancelledError()]:

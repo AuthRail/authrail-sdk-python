@@ -28,6 +28,7 @@ from ._protocol import (
     valid_provider_reference,
 )
 from .guard import GuardHandler, GuardProcessing, process_guard, registered_handlers
+from .models import ModelsClient
 from .observe import _REF, _UUID, AsyncObserveClient, _matches
 from .types import (
     AuthRailError,
@@ -231,6 +232,7 @@ class EnforceResult:
 
 Executor = Callable[[JSONObject, ExecutionContext], Awaitable[JSONObject]]
 ExecutionCheckpoint = Callable[[ExecutionContext], Awaitable[None]]
+ReleasedResultCheckpoint = Callable[[ExecutionContext, JSONObject], Awaitable[None]]
 
 
 def _permitted(decision: Decision) -> bool:
@@ -333,6 +335,10 @@ class AsyncEnforceClient:
         client._pending = weakref.WeakKeyDictionary()
         return client
 
+    @property
+    def models(self) -> ModelsClient:
+        return self._sidecar.models
+
     async def admit_trajectory_session(
         self, principal_id: str, session_id: str
     ) -> TrajectorySession:
@@ -366,12 +372,15 @@ class AsyncEnforceClient:
         execute: Executor,
         *,
         execution_checkpoint: ExecutionCheckpoint | None = None,
+        released_result_checkpoint: ReleasedResultCheckpoint | None = None,
     ) -> EnforceResult:
         """Check the call, retain its start, invoke once, then check the returned result."""
         if (
             not callable(execute)
             or execution_checkpoint is not None
             and not callable(execution_checkpoint)
+            or released_result_checkpoint is not None
+            and not callable(released_result_checkpoint)
         ):
             raise AuthRailError("A protected async function is required")
         try:
@@ -393,7 +402,8 @@ class AsyncEnforceClient:
                 self._pending[blocked] = (continuation, execute)
             raise blocked
         return await self._execute(
-            call, decision, execute, None, execution_checkpoint, original_arguments
+            call, decision, execute, None, execution_checkpoint, released_result_checkpoint,
+            original_arguments
         )
 
     async def _process_guard(
@@ -427,12 +437,17 @@ class AsyncEnforceClient:
         blocked: EnforceBlockedError,
         *,
         execution_checkpoint: ExecutionCheckpoint | None = None,
+        released_result_checkpoint: ReleasedResultCheckpoint | None = None,
     ) -> EnforceResult:
         """Resume the original same-process callback after an exact one-use permit claim."""
         pending = self._pending.pop(blocked, None)
         if pending is None:
             raise EnforceBlockedError("tool_call", False, blocked.decision)
-        return await self.resume_approval_from(*pending, execution_checkpoint=execution_checkpoint)
+        return await self.resume_approval_from(
+            *pending,
+            execution_checkpoint=execution_checkpoint,
+            released_result_checkpoint=released_result_checkpoint,
+        )
 
     def _restore(self, continuation: ApprovalContinuation) -> tuple[PreparedCall, Decision]:
         if (
@@ -494,10 +509,12 @@ class AsyncEnforceClient:
         execute: Executor,
         *,
         execution_checkpoint: ExecutionCheckpoint | None = None,
+        released_result_checkpoint: ReleasedResultCheckpoint | None = None,
     ) -> EnforceResult:
         """Resume a protected persisted call; this does not restore or schedule an agent session."""
         return await self._resume(
-            continuation, execute, recover=False, execution_checkpoint=execution_checkpoint
+            continuation, execute, recover=False, execution_checkpoint=execution_checkpoint,
+            released_result_checkpoint=released_result_checkpoint,
         )
 
     async def recover_approval_from(
@@ -506,10 +523,12 @@ class AsyncEnforceClient:
         execute: Executor,
         *,
         execution_checkpoint: ExecutionCheckpoint | None = None,
+        released_result_checkpoint: ReleasedResultCheckpoint | None = None,
     ) -> EnforceResult:
         """Recover an existing unstarted permit after a lost claim response; never mint another."""
         return await self._resume(
-            continuation, execute, recover=True, execution_checkpoint=execution_checkpoint
+            continuation, execute, recover=True, execution_checkpoint=execution_checkpoint,
+            released_result_checkpoint=released_result_checkpoint,
         )
 
     async def _resume(
@@ -519,11 +538,14 @@ class AsyncEnforceClient:
         *,
         recover: bool,
         execution_checkpoint: ExecutionCheckpoint | None,
+        released_result_checkpoint: ReleasedResultCheckpoint | None,
     ) -> EnforceResult:
         if (
             not callable(execute)
             or execution_checkpoint is not None
             and not callable(execution_checkpoint)
+            or released_result_checkpoint is not None
+            and not callable(released_result_checkpoint)
         ):
             raise AuthRailError("A protected async function is required")
         try:
@@ -565,6 +587,7 @@ class AsyncEnforceClient:
             execute,
             cast(str, permit["permitId"]),
             execution_checkpoint,
+            released_result_checkpoint,
             continuation.original_arguments,
         )
 
@@ -656,6 +679,7 @@ class AsyncEnforceClient:
         execute: Executor,
         *,
         execution_checkpoint: ExecutionCheckpoint | None = None,
+        released_result_checkpoint: ReleasedResultCheckpoint | None = None,
         fact_resolutions: Sequence[JSONObject] | None = None,
         trajectory: JSONObject | None = None,
     ) -> EnforceResult:
@@ -691,7 +715,52 @@ class AsyncEnforceClient:
                 else None
             )
             raise EnforceBlockedError("tool_call", False, decision, fresh)
-        return await self._execute(call, decision, execute, None, execution_checkpoint, original)
+        if released_result_checkpoint is not None and not callable(released_result_checkpoint):
+            raise EnforceBlockedError("tool_call", False, decision)
+        return await self._execute(
+            call, decision, execute, None, execution_checkpoint,
+            released_result_checkpoint, original,
+        )
+
+    async def execution_status(self, context: ExecutionContext) -> JSONObject:
+        """Read the last retained receipt for the original attempt."""
+        _validate_execution(context)
+        status = await self._submit_execution(context, "status")
+        if (
+            status.get("actionId") != context.action_id
+            or status.get("attemptId") != context.attempt_id
+            or not isinstance(status.get("actionState"), str)
+            or type(status.get("isCurrentAttempt")) is not bool
+            or not isinstance(status.get("lastReceipt"), str)
+            or not isinstance(status.get("recordedAt"), str)
+        ):
+            raise AuthRailError("Invalid execution status response")
+        return status
+
+    async def _submit_execution(
+        self, context: ExecutionContext, event: str, provider_reference: str | None = None
+    ) -> JSONObject:
+        fields: JSONObject = {
+            "actionId": context.action_id,
+            "attemptId": context.attempt_id,
+            "permitId": context.permit_id,
+            "event": event,
+            "inputSha256": context.input_sha256,
+            "providerIdempotencyKey": context.provider_idempotency_key,
+            "providerReference": provider_reference,
+            "keySha256": self._sidecar._key_sha256(),
+        }
+        return await self._sidecar._request_json(
+            "/execution-receipts/status" if event == "status" else "/execution-receipts",
+            {
+                **fields,
+                "proof": self._sidecar._sign_statement("authrail.execution.receipt.v1", fields),
+            },
+            status=200 if event == "status" else 201,
+            deadline_seconds=3.0,
+            idempotency_key=f"{context.action_id}:{context.attempt_id}:{event}",
+            traceparent=context.traceparent,
+        )
 
     async def report_execution(
         self,
@@ -715,27 +784,7 @@ class AsyncEnforceClient:
             or (event.startswith("reconciled_") and provider_reference is None)
         ):
             raise AuthRailError("Invalid execution report")
-        fields: JSONObject = {
-            "actionId": context.action_id,
-            "attemptId": context.attempt_id,
-            "permitId": context.permit_id,
-            "event": event,
-            "inputSha256": context.input_sha256,
-            "providerIdempotencyKey": context.provider_idempotency_key,
-            "providerReference": provider_reference,
-            "keySha256": self._sidecar._key_sha256(),
-        }
-        value = await self._sidecar._request_json(
-            "/execution-receipts",
-            {
-                **fields,
-                "proof": self._sidecar._sign_statement("authrail.execution.receipt.v1", fields),
-            },
-            status=201,
-            deadline_seconds=3.0,
-            idempotency_key=f"{context.action_id}:{context.attempt_id}:{event}",
-            traceparent=context.traceparent,
-        )
+        value = await self._submit_execution(context, event, provider_reference)
         if (
             not _matches(_UUID, value.get("receiptId"))
             or value.get("state") not in ("executing", "succeeded", "failed", "outcome_unknown")
@@ -767,6 +816,7 @@ class AsyncEnforceClient:
         execute: Executor,
         permit_id: str | None,
         execution_checkpoint: ExecutionCheckpoint | None,
+        released_result_checkpoint: ReleasedResultCheckpoint | None,
         original_arguments: bytes | None = None,
     ) -> EnforceResult:
         if not _matches(_UUID, decision.action_id):
@@ -878,4 +928,9 @@ class AsyncEnforceClient:
         )
         if not allowed or checked.action_id != decision.action_id:
             raise EnforceBlockedError("tool_result", True, checked)
+        if released_result_checkpoint is not None:
+            try:
+                await released_result_checkpoint(context, parse_object(snapshot(result)))
+            except (Exception, asyncio.CancelledError):
+                raise EnforceBlockedError("tool_result", True, checked) from None
         return EnforceResult(result, decision, checked, context)

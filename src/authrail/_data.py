@@ -41,7 +41,7 @@ class DataSourceBinding:
     """Private reader binding for one exact source version; never expose it to the agent."""
 
     source_version_id: str
-    kind: Literal["stripe", "quickbooks", "customer_api", "database", "mcp", "sdk"]
+    kind: Literal["stripe", "quickbooks", "customer_api", "database", "mcp"]
     resolve_resource: Callable[[DataResourceContext], str | Awaitable[str]] = field(repr=False)
     provider_account_id: str = ""
     source_identity: str = ""
@@ -91,7 +91,7 @@ def registered_data_sources(
             ):
                 _invalid()
         elif (
-            binding.kind not in ("customer_api", "database", "mcp", "sdk")
+            binding.kind not in ("customer_api", "database", "mcp")
             or not _SOURCE.fullmatch(binding.source_identity)
             or not _ACCOUNT.fullmatch(binding.account_boundary)
             or not _SOURCE.fullmatch(binding.lookup)

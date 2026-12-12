@@ -32,6 +32,7 @@ from ._protocol import (
     snapshot,
     valid_provider_reference,
 )
+from .models import ModelsClient
 from .types import (
     AuthRailError,
     Decision,
@@ -159,6 +160,7 @@ class AsyncObserveClient:
         self._http = httpx.AsyncClient(
             transport=transport, trust_env=False, follow_redirects=False, timeout=2.0
         )
+        self.models = ModelsClient(self._endpoint, self._token, self._http)
         self._pending: set[asyncio.Task[Observation]] = set()
 
     async def admit_trajectory_session(
