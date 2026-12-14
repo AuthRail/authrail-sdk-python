@@ -18,21 +18,23 @@ class ModelsClient:
         self._http = http
 
     async def invoke(
-        self, name: str, input: str, *, max_output_tokens: int | None = None
+        self, name: str, input: str, *, max_output_tokens: int | None = None,
+        execution_id: str | None = None,
     ) -> JSONObject:
         response = await self._http.post(
-            f"{self._endpoint}/models/invoke", json=self._body(name, input, max_output_tokens),
+            f"{self._endpoint}/models/invoke", json=self._body(name, input, max_output_tokens, execution_id),
             headers={"Authorization": f"Bearer {self._adapter_token}"}, timeout=70.0,
         )
         self._check(response)
         return cast(JSONObject, response.json())
 
     async def stream(
-        self, name: str, input: str, *, max_output_tokens: int | None = None
+        self, name: str, input: str, *, max_output_tokens: int | None = None,
+        execution_id: str | None = None,
     ) -> AsyncIterator[JSONObject]:
         async with self._http.stream(
             "POST", f"{self._endpoint}/models/stream",
-            json=self._body(name, input, max_output_tokens),
+            json=self._body(name, input, max_output_tokens, execution_id),
             headers={"Authorization": f"Bearer {self._adapter_token}"}, timeout=70.0,
         ) as response:
             self._check(response)
@@ -59,10 +61,14 @@ class ModelsClient:
                 raise AuthRailError("Model stream ended before completion")
 
     @staticmethod
-    def _body(name: str, input: str, limit: int | None) -> JSONObject:
+    def _body(
+        name: str, input: str, limit: int | None, execution_id: str | None = None
+    ) -> JSONObject:
         body: JSONObject = {"name": name, "input": input}
         if limit is not None:
             body["maxOutputTokens"] = limit
+        if execution_id is not None:
+            body["executionId"] = execution_id
         return body
 
     @staticmethod
