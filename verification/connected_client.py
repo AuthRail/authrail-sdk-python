@@ -8,7 +8,13 @@ from pathlib import Path
 
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 
-from authrail import ApprovalContinuation, AsyncEnforceClient, EnforceBlockedError, Operation
+from authrail import (
+    ApprovalContinuation,
+    AsyncEnforceClient,
+    EnforceBlockedError,
+    ExecutionContext,
+    Operation,
+)
 
 
 async def main() -> None:
@@ -49,11 +55,18 @@ async def main() -> None:
         ledger.commit()
         return {"accepted": True}
 
+    checkpoint = directory / "released-result.json"
+
+    async def save_released(context, result):
+        checkpoint.write_text(json.dumps({"execution": context.as_dict(), "result": result}))
+
     def effect_count() -> int:
         return ledger.execute("SELECT count(*) FROM effects").fetchone()[0]
 
     async with AsyncEnforceClient(**config) as client:
-        allowed = await client.enforce(operation("allow"), {"amount": 40}, execute)
+        allowed = await client.enforce(
+            operation("allow"), {"amount": 40}, execute, released_result_checkpoint=save_released
+        )
         assert allowed.result == {"accepted": True}
         assert allowed.call_decision.recording_status == "retained"
         assert allowed.result_decision.recording_status == "retained"
@@ -113,6 +126,12 @@ async def main() -> None:
     )
     restored = ApprovalContinuation.from_dict(json.loads(saved))
     async with AsyncEnforceClient(**config) as restarted:
+        saved_result = json.loads(checkpoint.read_text())
+        status = await restarted.execution_status(
+            ExecutionContext.from_dict(saved_result["execution"])
+        )
+        assert status["lastReceipt"] == "succeeded" and status["isCurrentAttempt"]
+        assert saved_result["result"] == {"accepted": True} and effect_count() == 1
         approved = await restarted.resume_approval_from(restored, execute)
         assert approved.result == {"accepted": True}
         assert approved.result_decision.recording_status == "retained"

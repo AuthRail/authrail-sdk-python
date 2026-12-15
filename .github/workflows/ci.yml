@@ -60,7 +60,7 @@ jobs:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
           repository: AuthRail/authrail-sidecar
-          ref: 88553ea2f18d107de4cea50b07e8bc037deedd8f
+          ref: 48f38cb79ae5656b2a2152d71770c79f77cc491a
           path: authrail-sidecar
           persist-credentials: false
       - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6

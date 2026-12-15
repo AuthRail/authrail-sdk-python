@@ -22,7 +22,8 @@ class ModelsClient:
         execution_id: str | None = None,
     ) -> JSONObject:
         response = await self._http.post(
-            f"{self._endpoint}/models/invoke", json=self._body(name, input, max_output_tokens, execution_id),
+            f"{self._endpoint}/models/invoke",
+            json=self._body(name, input, max_output_tokens, execution_id),
             headers={"Authorization": f"Bearer {self._adapter_token}"}, timeout=70.0,
         )
         self._check(response)
