@@ -8,17 +8,31 @@ import hashlib
 import re
 import time
 import uuid
-from collections.abc import Awaitable, Callable
+import weakref
+from collections.abc import Awaitable, Callable, Sequence
 from types import TracebackType
-from typing import TypeVar, cast
+from typing import Self, TypeVar, cast
 from urllib.parse import urlsplit
 
 import httpx
 from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 
+from ._contextual import read_contextual
+from ._data import DataSourceBinding, registered_data_sources, resolve_data
 from ._http import response_object
-from ._protocol import MAX_CONTEXT, MAX_VALUE, canonical, encode_input, parse_object, snapshot
+from ._protocol import (
+    MAX_CONTEXT,
+    MAX_EVALUATION_REQUEST,
+    MAX_VALUE,
+    ConfigurationChangedError,
+    canonical,
+    encode_input,
+    parse_object,
+    snapshot,
+    valid_provider_reference,
+)
+from .models import ModelsClient
 from .types import (
     AuthRailError,
     Decision,
@@ -29,6 +43,8 @@ from .types import (
     Operation,
     Phase,
     PreparedCall,
+    TrajectoryMigration,
+    TrajectorySession,
 )
 
 T = TypeVar("T")
@@ -53,12 +69,64 @@ class AsyncObserveClient:
         deployment_id: str,
         executor_private_key: bytes | Ed25519PrivateKey,
         transport: httpx.AsyncBaseTransport | None = None,
+        data_sources: Sequence[DataSourceBinding] | None = None,
+    ) -> None:
+        if not _matches(_UUID, organisation_id) or not _matches(_UUID, deployment_id):
+            raise AuthRailError("Invalid local sidecar deployment identity")
+        self._initialise_connection(
+            sidecar_url=sidecar_url,
+            adapter_token=adapter_token,
+            executor_private_key=executor_private_key,
+            transport=transport,
+            data_sources=data_sources,
+        )
+        self._organisation_id = organisation_id
+        self._deployment_id = deployment_id
+
+    @classmethod
+    async def connect(
+        cls,
+        *,
+        sidecar_url: str,
+        adapter_token: str,
+        executor_private_key: bytes | Ed25519PrivateKey,
+        transport: httpx.AsyncBaseTransport | None = None,
+        data_sources: Sequence[DataSourceBinding] | None = None,
+    ) -> Self:
+        """Bind identity from the local sidecar's current verified Rails."""
+        from ._connection import sidecar_identity
+
+        client = cls.__new__(cls)
+        client._initialise_connection(
+            sidecar_url=sidecar_url,
+            adapter_token=adapter_token,
+            executor_private_key=executor_private_key,
+            transport=transport,
+            data_sources=data_sources,
+        )
+        try:
+            client._organisation_id, client._deployment_id = await sidecar_identity(
+                client._http, client._endpoint, client._token
+            )
+        except BaseException:
+            await client.aclose()
+            raise
+        return client
+
+    def _initialise_connection(
+        self,
+        *,
+        sidecar_url: str,
+        adapter_token: str,
+        executor_private_key: bytes | Ed25519PrivateKey,
+        transport: httpx.AsyncBaseTransport | None,
+        data_sources: Sequence[DataSourceBinding] | None,
     ) -> None:
         try:
             url = urlsplit(sidecar_url)
             port = url.port
             valid = (
-                url.scheme == "http"
+                url.scheme in ("http", "https")
                 and url.hostname in ("127.0.0.1", "::1")
                 and url.username is None
                 and url.password is None
@@ -71,8 +139,6 @@ class AsyncObserveClient:
                 and not any(c.isspace() or ord(c) < 32 for c in sidecar_url)
                 and _matches(_REF, adapter_token)
                 and len(adapter_token) >= 32
-                and _matches(_UUID, organisation_id)
-                and _matches(_UUID, deployment_id)
             )
             if not valid:
                 raise ValueError("configuration")
@@ -83,16 +149,82 @@ class AsyncObserveClient:
                 raise ValueError("key")
         except (ValueError, TypeError, AttributeError):
             raise AuthRailError("Invalid local sidecar configuration or Ed25519 key") from None
+        self._data_calls: weakref.WeakKeyDictionary[PreparedCall, PreparedCall] = (
+            weakref.WeakKeyDictionary()
+        )
+        self._data_sources = registered_data_sources(data_sources)
         self._endpoint = sidecar_url.rstrip("/")
         self._token = adapter_token
-        self._organisation_id = organisation_id
-        self._deployment_id = deployment_id
         self._private = private
         # Never send a local adapter credential through an environment proxy or a redirect.
         self._http = httpx.AsyncClient(
             transport=transport, trust_env=False, follow_redirects=False, timeout=2.0
         )
+        self.models = ModelsClient(self._endpoint, self._token, self._http)
         self._pending: set[asyncio.Task[Observation]] = set()
+
+    async def admit_trajectory_session(
+        self, principal_id: str, session_id: str
+    ) -> TrajectorySession:
+        """Admit or inspect the current generation without replaying a business action."""
+        if not _matches(_REF, principal_id) or not _matches(_REF, session_id):
+            raise AuthRailError("Invalid trajectory identity")
+        value = await self._request_json(
+            "/trajectory/sessions",
+            {"principalId": principal_id, "sessionId": session_id},
+            status=200,
+            deadline_seconds=2,
+        )
+        generation, sequence = value.get("generation"), value.get("nextSequence")
+        if (
+            value.get("principalId") != principal_id
+            or value.get("sessionId") != session_id
+            or any(
+                type(counter) is not int or not 0 < counter <= 9007199254740991
+                for counter in (generation, sequence)
+            )
+        ):
+            raise AuthRailError("Invalid trajectory admission response")
+        return TrajectorySession(
+            principal_id, session_id, cast(int, generation), cast(int, sequence)
+        )
+
+    async def retire_trajectory_session(self, session: TrajectorySession) -> None:
+        """Retire only this generation; pending reports and unknown effects stay retained."""
+        if (
+            not _matches(_REF, session.principal_id)
+            or not _matches(_REF, session.session_id)
+            or type(session.generation) is not int
+            or not 0 < session.generation <= 9007199254740991
+        ):
+            raise AuthRailError("Invalid trajectory retirement")
+        await self._request_json(
+            "/trajectory/sessions/retire",
+            {
+                "principalId": session.principal_id,
+                "sessionId": session.session_id,
+                "generation": session.generation,
+            },
+            status=204,
+            deadline_seconds=2,
+        )
+
+    async def migrate_legacy_trajectory_sessions(self) -> TrajectoryMigration:
+        """Explicitly disable legacy admissions and retire only their local histories."""
+        value = await self._request_json(
+            "/trajectory/sessions/migrate-legacy",
+            {"disableLegacy": True},
+            status=200,
+            deadline_seconds=2,
+        )
+        count = value.get("retiredLegacySessions")
+        if (
+            value.get("legacyDisabled") is not True
+            or type(count) is not int
+            or not 0 <= count <= 128
+        ):
+            raise AuthRailError("Invalid trajectory migration response")
+        return TrajectoryMigration(True, count)
 
     async def __aenter__(self) -> AsyncObserveClient:
         return self
@@ -208,6 +340,20 @@ class AsyncObserveClient:
             "signature": base64.urlsafe_b64encode(signature).rstrip(b"=").decode("ascii"),
         }
 
+    def _contextual_preflight(
+        self, call: PreparedCall, phase: Phase, result: object, expected_bundle: JSONObject | None
+    ) -> JSONObject:
+        body = call.as_dict()
+        body["formatVersion"] = 1
+        body["phase"] = phase
+        body["identityProof"] = self._proof(call, phase, result, int(time.time()))
+        if expected_bundle:
+            body["expectedBundle"] = expected_bundle
+        if phase == "tool_result":
+            body["result"] = cast(JSONObject, result)
+            body.pop("reviewSummary", None)
+        return body
+
     async def evaluate(
         self,
         call: PreparedCall,
@@ -223,12 +369,81 @@ class AsyncObserveClient:
         phase: Phase,
         expected_mode: str,
         result: object = None,
+        expected_bundle: JSONObject | None = None,
+        refresh_retained_facts: bool = False,
     ) -> Decision:
         if phase not in ("tool_call", "tool_result"):
             raise AuthRailError("Invalid evaluation phase")
-        body = call.as_dict()
-        if body.get("reviewSummary") is not None and expected_mode != "enforce":
+        original_call = call
+        call, data_bundle, data_sequence, has_managed_requirements = await resolve_data(
+            self._http,
+            self._endpoint,
+            self._token,
+            self._data_sources,
+            call,
+            phase,
+            refresh_retained_facts,
+            expected_bundle,
+        )
+        if (
+            expected_bundle
+            and data_bundle
+            and (
+                expected_bundle["bundleId"] != data_bundle
+                or expected_bundle["sequence"] != data_sequence
+            )
+        ):
+            raise ConfigurationChangedError()
+        if expected_bundle is None and data_bundle:
+            expected_bundle = {"bundleId": data_bundle, "sequence": data_sequence}
+        if call.as_dict().get("reviewSummary") is not None and expected_mode != "enforce":
             raise AuthRailError("Review summary requires Enforce")
+        findings = await read_contextual(
+            self._http,
+            endpoint=self._endpoint,
+            token=self._token,
+            organisation_id=self._organisation_id,
+            deployment_id=self._deployment_id,
+            private_key=self._private,
+            call=call,
+            phase=phase,
+            result=result,
+            expected_bundle=expected_bundle,
+            evaluation=self._contextual_preflight(call, phase, result, expected_bundle),
+        )
+        if has_managed_requirements and findings:
+            # Interpretation can outlast a one-second source freshness window. Refresh once,
+            # then bind findings again if any signed input changed; never reuse old bindings.
+            previous_input = encode_input(call.as_dict(), phase, result)
+            call, data_bundle, data_sequence, _ = await resolve_data(
+                self._http,
+                self._endpoint,
+                self._token,
+                self._data_sources,
+                call,
+                phase,
+                True,
+                expected_bundle,
+            )
+            if encode_input(call.as_dict(), phase, result) != previous_input:
+                findings = await read_contextual(
+                    self._http,
+                    endpoint=self._endpoint,
+                    token=self._token,
+                    organisation_id=self._organisation_id,
+                    deployment_id=self._deployment_id,
+                    private_key=self._private,
+                    call=call,
+                    phase=phase,
+                    result=result,
+                    expected_bundle=expected_bundle,
+                    evaluation=self._contextual_preflight(call, phase, result, expected_bundle),
+                )
+        body = call.as_dict()
+        if expected_bundle:
+            body["expectedBundle"] = expected_bundle
+        if findings:
+            body["contextualFindings"] = findings
         body["formatVersion"] = 1
         body["phase"] = phase
         body["identityProof"] = self._proof(call, phase, result, int(time.time()))
@@ -239,7 +454,8 @@ class AsyncObserveClient:
             "/evaluate",
             body,
             status=200,
-            deadline_seconds=4.0 if expected_mode == "enforce" else 2.0,
+            # Enforce must wait for the sidecar's durable recording window.
+            deadline_seconds=10.0 if expected_mode == "enforce" else 2.0,
             idempotency_key=call.action_key,
             traceparent=call.traceparent,
         )
@@ -267,6 +483,12 @@ class AsyncObserveClient:
             )
         ):
             raise AuthRailError("Invalid sidecar decision")
+        if data_bundle and (
+            value.get("bundleId") != data_bundle or value.get("sequence") != data_sequence
+        ):
+            raise AuthRailError("Data source bundle changed")
+        if phase == "tool_call" and self._data_sources is not None:
+            self._data_calls[original_call] = call
         return Decision(
             call.request_id,
             cast(str, value["outcome"]),
@@ -326,12 +548,22 @@ class AsyncObserveClient:
                     method,
                     self._endpoint + path,
                     headers=headers,
-                    content=snapshot(body) if body is not None else None,
+                    content=snapshot(
+                        body, MAX_EVALUATION_REQUEST if path == "/evaluate" else MAX_CONTEXT
+                    )
+                    if body is not None
+                    else None,
                     timeout=deadline_seconds,
                 ) as response,
             ):
+                if path == "/evaluate" and response.status_code == 409:
+                    conflict = await response_object(response, 128)
+                    if conflict == {"code": "configuration_changed"}:
+                        raise ConfigurationChangedError()
                 if response.status_code != status:
                     raise AuthRailError(f"Sidecar returned HTTP {response.status_code}")
+                if status == 204:
+                    return {}
                 data = bytearray()
                 async for chunk in response.aiter_bytes():
                     if len(data) + len(chunk) > MAX_CONTEXT:
@@ -368,12 +600,13 @@ class AsyncObserveClient:
             event
             not in ("succeeded", "failed", "unknown", "reconciled_succeeded", "reconciled_failed")
             or not _matches(_REF, provider_idempotency_key)
-            or (provider_reference is not None and not _matches(_REF, provider_reference))
+            or (provider_reference is not None and not valid_provider_reference(provider_reference))
             or (event.startswith("reconciled_") and provider_reference is None)
             or not _matches(_UUID, call.request_id)
             or not _matches(_REF, call.action_key)
         ):
             raise AuthRailError("Invalid observed execution report")
+        call = self._data_calls.get(call, call)
         original = call.as_dict()
         version = original.get("operationVersionId")
         if not _matches(_UUID, version):

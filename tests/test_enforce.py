@@ -11,15 +11,18 @@ from datetime import UTC, datetime, timedelta
 
 import httpx
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+from test_observe import LegacySidecarTransport
 
 from authrail import (
     ApprovalContinuation,
     AsyncEnforceClient,
+    AuthRailError,
     EnforceBlockedError,
     EnforceOutcomeUnknownError,
     ExecutionContext,
     Operation,
 )
+from authrail._protocol import canonical
 
 ORG = "00000000-0000-4000-8000-000000000001"
 DEPLOYMENT = "00000000-0000-4000-8000-000000000002"
@@ -29,6 +32,7 @@ APPROVAL = "00000000-0000-4000-8000-000000000011"
 PERMIT = "00000000-0000-4000-8000-000000000012"
 RECEIPT = "00000000-0000-4000-8000-000000000013"
 KEY = Ed25519PrivateKey.from_private_bytes(bytes(32))
+BUNDLE = "00000000-0000-4000-8000-000000000030"
 
 
 def operation():
@@ -64,9 +68,22 @@ class Transport:
         statement.update({key: body[key] for key in fields})
         statement.update({key: proof[key] for key in ["issuedAt", "expiresAt"]})
         signature = base64.urlsafe_b64decode(proof["signature"] + "==")
-        KEY.public_key().verify(signature, json.dumps(statement, separators=(",", ":")).encode())
+        KEY.public_key().verify(signature, canonical(statement, ordered=True).encode())
 
     def __call__(self, request):
+        if request.method == "GET" and request.url.path == "/guard-requirements":
+            return httpx.Response(
+                200,
+                json={
+                    "formatVersion": 1,
+                    "operationVersionId": VERSION,
+                    "phase": request.url.params["phase"],
+                    "bundleId": BUNDLE,
+                    "sequence": 1,
+                    "coverage": "evaluated",
+                    "requirements": [],
+                },
+            )
         body = json.loads(request.content)
         self.requests.append((request.url.path, body))
         if request.url.path == "/evaluate":
@@ -79,6 +96,8 @@ class Transport:
                 recordingStatus="retained",
                 reportReplayed=False,
                 actionId=ACTION,
+                bundleId=BUNDLE,
+                sequence=1,
             )
             if self.need_approval:
                 value.update(outcome="approval_required")
@@ -159,12 +178,38 @@ def client(transport, deployment=DEPLOYMENT, **kwargs):
         organisation_id=ORG,
         deployment_id=deployment,
         executor_private_key=KEY,
-        transport=httpx.MockTransport(transport),
+        transport=LegacySidecarTransport(httpx.MockTransport(transport)),
         **kwargs,
     )
 
 
 class EnforceTests(unittest.IsolatedAsyncioTestCase):
+    async def test_slow_retention_waits_before_running_the_callback_once(self):
+        transport = Transport()
+        released = False
+        callbacks = 0
+
+        async def delayed(request):
+            nonlocal released
+            if request.url.path == "/evaluate":
+                body = json.loads(request.content)
+                if body["phase"] == "tool_call":
+                    await asyncio.sleep(4.2)
+                    released = True
+            return transport(request)
+
+        async def execute(arguments, context):
+            nonlocal callbacks
+            self.assertTrue(released)
+            self.assertEqual(transport.requests[-1][1]["event"], "started")
+            callbacks += 1
+            return {"status": "done"}
+
+        async with client(delayed) as sdk:
+            result = await sdk.enforce(operation(), {"amount": 1}, execute)
+        self.assertEqual(result.result, {"status": "done"})
+        self.assertEqual(callbacks, 1)
+
     async def test_permission_and_fresh_start_gate_the_callback(self):
         failures = [
             {"outcome": "deny"},
@@ -189,21 +234,139 @@ class EnforceTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(len(transport.requests), 1)
 
     async def test_lost_or_replayed_start_cannot_run_the_callback(self):
-        for start in [{"replayed": True}, {"state": "succeeded"}, {"receiptId": "invalid"}]:
+        for start in [
+            {"replayed": True},
+            {"state": "succeeded"},
+            {"receiptId": "invalid"},
+            {"replayed": None},
+            None,
+        ]:
             transport = Transport()
-            transport.start = start
+            transport.start = start or {}
+            transport.fail_start = start is None
+            checkpoints = []
             async with client(transport) as sdk:
 
                 async def forbidden(arguments, context):
                     self.fail("Unacknowledged start ran a callback")
 
-                with self.assertRaises(EnforceBlockedError):
-                    await sdk.enforce(operation(), {"amount": 80}, forbidden)
+                async def checkpoint(context, checkpoints=checkpoints):
+                    checkpoints.append(context)
+
+                with self.assertRaises(EnforceOutcomeUnknownError) as caught:
+                    await sdk.enforce(
+                        operation(), {"amount": 80}, forbidden, execution_checkpoint=checkpoint
+                    )
+            self.assertEqual(caught.exception.recovery, checkpoints[0])
+            sent = transport.requests[-1][1]
+            for field in [
+                "actionId",
+                "attemptId",
+                "permitId",
+                "inputSha256",
+                "providerIdempotencyKey",
+            ]:
+                self.assertEqual(caught.exception.recovery.as_dict()[field], sent[field])
+
+    async def test_checkpoint_persists_exact_recovery_before_start(self):
         transport = Transport()
-        transport.fail_start = True
+        checkpoints = []
+        released = []
         async with client(transport) as sdk:
-            with self.assertRaises(EnforceBlockedError):
-                await sdk.enforce(operation(), {"amount": 80}, forbidden)
+
+            async def checkpoint(context):
+                self.assertFalse(transport.started)
+                self.assertFalse(
+                    any(path == "/execution-receipts" for path, _ in transport.requests)
+                )
+                checkpoints.append(ExecutionContext.from_dict(context.as_dict()))
+
+            async def execute(arguments, context):
+                self.assertEqual(checkpoints, [context])
+                self.assertTrue(transport.started)
+                return {"status": "paid"}
+
+            async def save_released(context, value):
+                self.assertEqual(checkpoints, [context])
+                self.assertEqual(value, {"status": "paid"})
+                self.assertTrue(any(
+                    path == "/evaluate" and body.get("phase") == "tool_result"
+                    for path, body in transport.requests
+                ))
+                released.append((context, value))
+
+            result = await sdk.enforce(
+                operation(), {"amount": 80}, execute,
+                execution_checkpoint=checkpoint, released_result_checkpoint=save_released,
+            )
+            # A later call on the same client must not inherit this request's save hook.
+            with self.assertRaises(EnforceOutcomeUnknownError):
+                await sdk.enforce(operation(), {"amount": 80}, execute)
+        self.assertEqual(checkpoints, [result.execution])
+        self.assertEqual(released, [(result.execution, {"status": "paid"})])
+
+    async def test_checkpoint_failure_or_cancellation_withholds_start(self):
+        for failure in [RuntimeError("private storage failure"), asyncio.CancelledError()]:
+            transport = Transport()
+            async with client(transport) as sdk:
+
+                async def checkpoint(context, failure=failure):
+                    raise failure
+
+                async def forbidden(arguments, context):
+                    self.fail("Unpersisted request ran a callback")
+
+                expected = (
+                    asyncio.CancelledError
+                    if isinstance(failure, asyncio.CancelledError)
+                    else EnforceBlockedError
+                )
+                with self.assertRaises(expected):
+                    await sdk.enforce(
+                        operation(), {"amount": 80}, forbidden, execution_checkpoint=checkpoint
+                    )
+            self.assertFalse(transport.started)
+            self.assertFalse(any(path == "/execution-receipts" for path, _ in transport.requests))
+
+    async def test_cancellation_during_start_keeps_checkpoint_and_withholds_callback(self):
+        transport = Transport()
+        retained = asyncio.Event()
+        checkpoints = []
+
+        async def delayed(request):
+            response = transport(request)
+            if (
+                request.url.path == "/execution-receipts"
+                and json.loads(request.content)["event"] == "started"
+            ):
+                retained.set()
+                await asyncio.wait_for(asyncio.Event().wait(), timeout=2)
+            return response
+
+        async with client(delayed) as sdk:
+
+            async def checkpoint(context):
+                checkpoints.append(context)
+
+            async def forbidden(arguments, context):
+                self.fail("Cancelled start ran a callback")
+
+            task = asyncio.create_task(
+                sdk.enforce(operation(), {"amount": 80}, forbidden, execution_checkpoint=checkpoint)
+            )
+            try:
+                await asyncio.wait_for(retained.wait(), timeout=1)
+                task.cancel()
+                with self.assertRaises(EnforceOutcomeUnknownError) as caught:
+                    await task
+            finally:
+                if not task.done():
+                    task.cancel()
+                try:
+                    await task
+                except (asyncio.CancelledError, EnforceOutcomeUnknownError):
+                    pass
+        self.assertEqual(caught.exception.recovery, checkpoints[0])
 
     async def test_execution_uses_checked_arguments_and_preserves_receipt_identity(self):
         transport = Transport()
@@ -300,18 +463,29 @@ class EnforceTests(unittest.IsolatedAsyncioTestCase):
         transport = Transport()
         continuation = await self.pending(transport)
         effects = []
+        checkpoints = []
         async with client(transport) as sdk:
 
+            async def checkpoint(context):
+                checkpoints.append(context)
+
             async def execute(arguments, context):
+                self.assertEqual(checkpoints[-1], context)
                 effects.append((arguments, context))
                 return {"status": "paid"}
 
-            result = await sdk.resume_approval_from(continuation, execute)
+            result = await sdk.resume_approval_from(
+                continuation, execute, execution_checkpoint=checkpoint
+            )
             self.assertEqual(result.execution.permit_id, PERMIT)
             self.assertEqual(result.execution.attempt_id, continuation.call.request_id)
             self.assertEqual(result.result_decision.outcome, "approval_required")
-            with self.assertRaises(EnforceBlockedError):
-                await sdk.recover_approval_from(continuation, execute)
+            with self.assertRaises(EnforceOutcomeUnknownError) as caught:
+                await sdk.recover_approval_from(
+                    continuation, execute, execution_checkpoint=checkpoint
+                )
+            self.assertEqual(caught.exception.recovery, result.execution)
+            self.assertEqual(checkpoints, [result.execution, result.execution])
         self.assertEqual(len(effects), 1)
         self.assertEqual(effects[0][0], {"amount": 80})
 
@@ -319,9 +493,15 @@ class EnforceTests(unittest.IsolatedAsyncioTestCase):
         transport = Transport()
         transport.need_approval = True
         effects = []
+        checkpoints = []
         async with client(transport) as sdk:
 
+            async def checkpoint(context):
+                self.assertFalse(transport.started)
+                checkpoints.append(context)
+
             async def execute(arguments, context):
+                self.assertEqual(checkpoints, [context])
                 effects.append(arguments["amount"])
                 return {"status": "paid"}
 
@@ -329,7 +509,7 @@ class EnforceTests(unittest.IsolatedAsyncioTestCase):
                 await sdk.enforce(operation(), {"amount": 80}, execute)
             blocked = caught.exception
             self.assertEqual(effects, [])
-            await sdk.resume_approval(blocked)
+            await sdk.resume_approval(blocked, execution_checkpoint=checkpoint)
             with self.assertRaises(EnforceBlockedError):
                 await sdk.resume_approval(blocked)
         self.assertEqual(effects, [80])
@@ -339,16 +519,25 @@ class EnforceTests(unittest.IsolatedAsyncioTestCase):
         continuation = await self.pending(transport)
         transport.lost_claim = True
         effects = []
+        checkpoints = []
         async with client(transport) as sdk:
 
+            async def checkpoint(context):
+                self.assertFalse(transport.started)
+                checkpoints.append(context)
+
             async def execute(arguments, context):
+                self.assertEqual(checkpoints, [context])
                 effects.append("paid")
                 return {"status": "paid"}
 
             with self.assertRaises(EnforceBlockedError):
                 await sdk.resume_approval_from(continuation, execute)
             self.assertEqual(effects, [])
-            await sdk.recover_approval_from(continuation, execute)
+            result = await sdk.recover_approval_from(
+                continuation, execute, execution_checkpoint=checkpoint
+            )
+            self.assertEqual(checkpoints, [result.execution])
         paths = [path for path, body in transport.requests]
         self.assertEqual(paths.count("/approval-permits/claim"), 1)
         self.assertEqual(paths.count("/approval-permits/recover"), 1)
@@ -387,3 +576,99 @@ class EnforceTests(unittest.IsolatedAsyncioTestCase):
             with self.assertRaises(EnforceOutcomeUnknownError):
                 await task
         self.assertEqual(transport.requests[-1][1]["event"], "unknown")
+
+    async def test_configuration_renewal_retries_only_preparation_and_effect_once(self):
+        class Renewing(Transport):
+            def __init__(self):
+                super().__init__()
+                self.sequence = 1
+                self.checks = {"tool_call": 0, "tool_result": 0}
+
+            def __call__(self, request):
+                response = super().__call__(request)
+                if request.url.path == "/guard-requirements":
+                    data = response.json()
+                    data["sequence"] = self.sequence
+                    return httpx.Response(200, json=data)
+                if request.url.path == "/evaluate":
+                    body = json.loads(request.content)
+                    assert body["expectedBundle"] == {"bundleId": BUNDLE, "sequence": self.sequence}
+                    self.checks[body["phase"]] += 1
+                    if self.checks[body["phase"]] == 1:
+                        self.sequence += 1
+                        return httpx.Response(409, json={"code": "configuration_changed"})
+                    data = response.json()
+                    data["sequence"] = self.sequence
+                    return httpx.Response(200, json=data)
+                return response
+
+        transport = Renewing()
+        effects = []
+        async with client(transport) as sdk:
+
+            async def execute(arguments, context):
+                effects.append(arguments)
+                return {"status": "paid"}
+
+            result = await sdk.enforce(operation(), {"amount": 80}, execute)
+        self.assertEqual(result.result, {"status": "paid"})
+        self.assertEqual(transport.checks, {"tool_call": 2, "tool_result": 2})
+        self.assertEqual(effects, [{"amount": 80}])
+
+    async def test_stale_approval_status_refresh_has_new_attempt_and_no_vote_transfer(self):
+        class Stale(Transport):
+            def __init__(self):
+                super().__init__()
+                self.need_approval = True
+                self.checks = []
+
+            def __call__(self, request):
+                if request.url.path == "/approval-permits/status":
+                    body = json.loads(request.content)
+                    self.verify_proof(
+                        body,
+                        "authrail.approval.status.v1",
+                        ["approvalRequestId", "actionId", "inputSha256", "keySha256"],
+                    )
+                    return httpx.Response(
+                        200,
+                        json={
+                            "actionId": ACTION,
+                            "approvalRequestId": APPROVAL,
+                            "state": "permit_issued",
+                            "requiresRefresh": True,
+                            "expiresAt": (datetime.now(UTC) - timedelta(minutes=1)).isoformat(),
+                        },
+                    )
+                response = super().__call__(request)
+                if request.url.path == "/evaluate":
+                    self.checks.append(json.loads(request.content))
+                return response
+
+        transport = Stale()
+        continuation = await self.pending(transport)
+        async with client(transport) as sdk:
+            state = await sdk.approval_status(continuation)
+            self.assertTrue(state.requires_refresh)
+            self.assertEqual(state.state, "permit_issued")
+
+            async def forbidden(arguments, context):
+                self.fail("Stale votes authorized an effect")
+
+            with self.assertRaises(EnforceBlockedError) as fresh:
+                await sdk.refresh_approval_from(continuation, forbidden)
+            self.assertIsNotNone(fresh.exception.approval_continuation)
+        self.assertNotEqual(transport.checks[0]["requestId"], transport.checks[1]["requestId"])
+        self.assertEqual(transport.checks[0]["arguments"], transport.checks[1]["arguments"])
+        self.assertFalse(transport.started)
+
+    async def test_reconcile_accepts_signed_opaque_references_and_rejects_invalid_bytes(self):
+        transport = Transport()
+        recovery = ExecutionContext(ACTION, VERSION, None, "a" * 64, "ar-" + ACTION)
+        async with client(transport) as sdk:
+            for reference in ["projects/acme/jobs/1?x=a&b=<value>", "é" * 2000]:
+                await sdk.reconcile(recovery, "succeeded", reference)
+            for reference in [" bad", "bad\nref", "bad\x7fref", "é" * 2001]:
+                with self.assertRaises(AuthRailError):
+                    await sdk.reconcile(recovery, "succeeded", reference)
+        self.assertEqual(len(transport.requests), 2)

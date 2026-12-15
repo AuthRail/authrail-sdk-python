@@ -1,5 +1,6 @@
 """AuthRail's Python adapter for a customer-side decision runtime."""
 
+from ._data import DataResourceContext, DataSourceBinding
 from .contextual import (
     DECISIONS_MODEL,
     DecisionsQuestion,
@@ -9,12 +10,15 @@ from .contextual import (
 from .discovery import discover
 from .enforce import (
     ApprovalContinuation,
+    ApprovalStatus,
     AsyncEnforceClient,
     EnforceBlockedError,
     EnforceOutcomeUnknownError,
     EnforceResult,
+    ExecutionCheckpoint,
     ExecutionContext,
     ExecutionReceipt,
+    ReleasedResultCheckpoint,
 )
 from .facts import (
     CustomerReadResult,
@@ -38,9 +42,15 @@ from .types import (
     ObserveRun,
     Operation,
     PreparedCall,
+    TrajectoryMigration,
+    TrajectorySession,
 )
 
 __all__ = [
+    "TrajectoryMigration",
+    "TrajectorySession",
+    "DataResourceContext",
+    "DataSourceBinding",
     "GuardHandler",
     "DECISIONS_MODEL",
     "DecisionsQuestion",
@@ -57,10 +67,13 @@ __all__ = [
     "lookup_quickbooks_invoice_balance",
     "new_customer_api_reader",
     "ApprovalContinuation",
+    "ApprovalStatus",
     "AsyncEnforceClient",
     "EnforceBlockedError",
     "EnforceOutcomeUnknownError",
     "EnforceResult",
+    "ExecutionCheckpoint",
+    "ReleasedResultCheckpoint",
     "ExecutionContext",
     "ExecutionReceipt",
     "AsyncObserveClient",

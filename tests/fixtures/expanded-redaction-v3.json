@@ -1,0 +1,97 @@
+[
+  {
+    "text": "Before sk-proj-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa after",
+    "mask": 1,
+    "expected": "Before [REDACTED] after"
+  },
+  {
+    "text": "Before sk-ant-api03-bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb after",
+    "mask": 1,
+    "expected": "Before [REDACTED] after"
+  },
+  {
+    "text": "Before xoxb-111111111111111111111111 after",
+    "mask": 1,
+    "expected": "Before [REDACTED] after"
+  },
+  {
+    "text": "Before AIzaddddddddddddddddddddddddddddddddddd after",
+    "mask": 1,
+    "expected": "Before [REDACTED] after"
+  },
+  {
+    "text": "Before glpat-eeeeeeeeeeeeeeeeeeee after",
+    "mask": 1,
+    "expected": "Before [REDACTED] after"
+  },
+  {
+    "text": "Before npm_ffffffffffffffffffffffffffffffffffff after",
+    "mask": 1,
+    "expected": "Before [REDACTED] after"
+  },
+  {
+    "text": "Before pypi-gggggggggggggggggggggggggggggg after",
+    "mask": 1,
+    "expected": "Before [REDACTED] after"
+  },
+  {
+    "text": "Before eyJhhhhhhhhhhhhhhhhhhhh.iiiiiiiiiiiiiiiiiiii.jjjjjjjjjjjjjjjjjjjj after",
+    "mask": 1,
+    "expected": "Before [REDACTED] after"
+  },
+  {
+    "text": "Before -----BEGIN ENCRYPTED PRIVATE KEY-----\nsynthetic\n-----END ENCRYPTED PRIVATE KEY----- after",
+    "mask": 1,
+    "expected": "Before [REDACTED] after"
+  },
+  {
+    "text": "Contact o'connor+tag@example.com please",
+    "mask": 2,
+    "expected": "Contact [REDACTED] please"
+  },
+  {
+    "text": "Contact customer!tag@example.co.uk please",
+    "mask": 2,
+    "expected": "Contact [REDACTED] please"
+  },
+  {
+    "text": "Contact help@service.xn--p1ai please",
+    "mask": 2,
+    "expected": "Contact [REDACTED] please"
+  },
+  {
+    "text": "Card 4111\t1111\t1111\t1111 thanks",
+    "mask": 4,
+    "expected": "Card [REDACTED] thanks"
+  },
+  {
+    "text": "Card 4111\u00a01111\u00a01111\u00a01111 thanks",
+    "mask": 4,
+    "expected": "Card [REDACTED] thanks"
+  },
+  {
+    "text": "Card 4111-1111-1111-1111 thanks",
+    "mask": 4,
+    "expected": "Card [REDACTED] thanks"
+  },
+  {
+    "text": "No secrets here; account 12345",
+    "mask": 7,
+    "expected": "No secrets here; account 12345"
+  },
+  {
+    "text": "Bad 4111 1111 1111 1112",
+    "mask": 4,
+    "expected": "Bad 4111 1111 1111 1112"
+  },
+  {
+    "text": "Contact jane@example.com",
+    "mask": 1,
+    "expected": "Contact jane@example.com"
+  },
+  {
+    "text": "Key sk-proj-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa; contact jane@example.com; card 4111 1111 1111 1111.",
+    "mask": 7,
+    "expected": "Key [REDACTED]; contact [REDACTED]; card [REDACTED]."
+  }
+]

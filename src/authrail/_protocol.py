@@ -11,6 +11,7 @@ from .types import AuthRailError, JSONObject, JSONValue, Phase
 
 MAX_CONTEXT = 128 * 1024
 MAX_VALUE = 64 * 1024
+MAX_EVALUATION_REQUEST = 512 * 1024
 
 
 def _string(value: str) -> str:
@@ -184,16 +185,47 @@ def encode_input(call: JSONObject, phase: Phase, result: object = None) -> str:
         entries.append('"factResolutions":[' + ",".join(encoded) + "]")
     trajectory = call.get("trajectory")
     if trajectory:
+        if type(trajectory) is dict:
+            generation, sequence = trajectory.get("generation"), trajectory.get("sequence")
+            if (generation is None) != (sequence is None) or any(
+                value is not None and (type(value) is not int or not 0 < value <= 9007199254740991)
+                for value in (generation, sequence)
+            ):
+                raise AuthRailError("Invalid trajectory generation or sequence")
         if type(trajectory) is dict and trajectory.get("start") is False:
             trajectory = {key: value for key, value in trajectory.items() if key != "start"}
         entries.append(
             '"trajectory":'
             + _fields(
                 trajectory,
-                ("sessionId", "start", "complete", "priorReadOperationVersionIds", "values"),
+                (
+                    "sessionId",
+                    "generation",
+                    "sequence",
+                    "start",
+                    "complete",
+                    "priorReadOperationVersionIds",
+                    "values",
+                ),
                 ("sessionId", "complete", "priorReadOperationVersionIds"),
             )
         )
     if call.get("guardEvidence"):
         entries.append('"guardEvidence":' + canonical(call["guardEvidence"]))
     return "{" + ",".join(entries) + "}"
+
+
+class ConfigurationChangedError(Exception):
+    """A preparation changed before the sidecar retained a decision."""
+
+
+def valid_provider_reference(value: object) -> bool:
+    """Opaque evidence only, never a URL or execution target."""
+    if type(value) is not str or not value or value.strip() != value:
+        return False
+    try:
+        return len(value.encode("utf-8")) <= 4000 and not any(
+            ord(c) < 32 or ord(c) == 127 for c in value
+        )
+    except UnicodeEncodeError:
+        return False
