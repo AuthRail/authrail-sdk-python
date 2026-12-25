@@ -226,7 +226,7 @@ async def process_guard(
     seen: set[str] = set()
     paths: list[list[str]] = []
     for requirement in requirements:
-        if type(requirement) is not dict or set(requirement) != {
+        if type(requirement) is not dict or set(requirement).difference({"checkId"}) != {
             "railVersionId",
             "ruleId",
             "kind",
@@ -238,6 +238,7 @@ async def process_guard(
         target = requirement["target"]
         if (
             not _matches(_UUID, requirement["railVersionId"])
+            or ("checkId" in requirement and not _matches(_UUID, requirement["checkId"]))
             or not _matches(_IDENTIFIER, requirement["ruleId"])
             or requirement["kind"] not in ("sanitize", "transform", "isolate")
             or not _matches(_IDENTIFIER, requirement["handlerId"])
