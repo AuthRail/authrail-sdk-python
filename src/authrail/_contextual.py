@@ -223,7 +223,7 @@ async def read_contextual(
             or not 1 <= len(fields) <= 4
         ):
             raise AuthRailError("Invalid contextual assessment")
-        identity = str(requirement["railVersionId"]) + ":" + str(check_id or "") + ":" + str(assessment["id"])
+        identity = f'{requirement["railVersionId"]}:{check_id or ""}:{assessment["id"]}'
         if identity in seen:
             raise AuthRailError("Duplicated contextual assessment")
         seen.add(identity)
