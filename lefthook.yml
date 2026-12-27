@@ -1,0 +1,8 @@
+pre-commit:
+  commands:
+    lint:
+      run: python -m ruff check src tests verification
+pre-push:
+  commands:
+    verify:
+      run: python -m ruff check src tests verification && python -m mypy && python -m unittest discover -s tests

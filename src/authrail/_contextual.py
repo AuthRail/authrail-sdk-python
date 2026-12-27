@@ -203,6 +203,9 @@ async def read_contextual(
             requirement.get("railVersionId"), _UUID
         ):
             raise AuthRailError("Invalid contextual requirement")
+        check_id = requirement.get("checkId")
+        if "checkId" in requirement and not _identifier(check_id, _UUID):
+            raise AuthRailError("Invalid contextual requirement")
         fallback = plan.get("formatVersion") == 2 and "assessment" not in requirement
         assessment = (
             {"id": "", "phase": requirement.get("phase"), "fields": requirement.get("fields")}
@@ -220,7 +223,7 @@ async def read_contextual(
             or not 1 <= len(fields) <= 4
         ):
             raise AuthRailError("Invalid contextual assessment")
-        identity = str(requirement["railVersionId"]) + ":" + str(assessment["id"])
+        identity = f'{requirement["railVersionId"]}:{check_id or ""}:{assessment["id"]}'
         if identity in seen:
             raise AuthRailError("Duplicated contextual assessment")
         seen.add(identity)
@@ -239,6 +242,7 @@ async def read_contextual(
             "deploymentId": deployment_id,
             "bundleId": plan["bundleId"],
             "railVersionId": requirement["railVersionId"],
+            **({"checkId": check_id} if check_id else {}),
             **({"assessmentId": assessment["id"]} if not fallback else {}),
             "operationVersionId": body["operationVersionId"],
             "requestId": call.request_id,
@@ -257,6 +261,7 @@ async def read_contextual(
                 for key in (
                     "bundleId",
                     "railVersionId",
+                    "checkId",
                     "assessmentId",
                     "operationVersionId",
                     "requestId",
