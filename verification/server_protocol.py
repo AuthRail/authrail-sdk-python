@@ -19,6 +19,7 @@ DEPLOYMENT = "00000000-0000-4000-8000-000000000002"
 VERSION = "00000000-0000-4000-8000-000000000008"
 ACTION = "00000000-0000-4000-8000-000000000010"
 PERMIT = "00000000-0000-4000-8000-000000000011"
+BUNDLE = "00000000-0000-4000-8000-000000000012"
 KEY = Ed25519PrivateKey.from_private_bytes(bytes(32))
 
 
@@ -27,6 +28,22 @@ async def collect():
     needs_approval = False
 
     def request(req):
+        if req.url.path in ("/guard-requirements", "/contextual-requirements"):
+            phase = (
+                req.url.params["phase"] if req.method == "GET" else json.loads(req.content)["phase"]
+            )
+            return httpx.Response(
+                200,
+                json={
+                    "formatVersion": 1,
+                    "operationVersionId": VERSION,
+                    "phase": phase,
+                    "bundleId": BUNDLE,
+                    "sequence": 1,
+                    "coverage": "evaluated",
+                    "requirements": [],
+                },
+            )
         body = json.loads(req.content)
         record = {"path": req.url.path, "body": body}
         records.append(record)
@@ -63,9 +80,11 @@ async def collect():
                 "recordingStatus": "retained",
                 "reportReplayed": False,
                 "actionId": ACTION,
+                "bundleId": BUNDLE,
+                "sequence": 1,
             }
             if needs_approval and body["phase"] == "tool_call":
-                value["approvalRequestId"] = VERSION
+                value["approvalRequestId"] = "00000000-0000-4000-8000-000000000013"
             return httpx.Response(200, json=value)
         if req.url.path.startswith("/approval-permits/"):
             return httpx.Response(

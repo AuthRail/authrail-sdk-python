@@ -490,22 +490,21 @@ Maintainers: see [Releasing](https://github.com/AuthRail/authrail-sdk-python/blo
 ### Connected server verification
 
 Maintainers with the sibling server checkout and its dependencies can check a
-built wheel against real AuthRail services and a disposable PostgreSQL container
-on macOS or Linux:
+built wheel against the server's Runtime setup integration suite on macOS or
+Linux. The check starts disposable PostgreSQL and Redis containers.
 
 ```bash
 python verification/connected_server.py \
-  --wheel /absolute/path/authrail-0.2.0-py3-none-any.whl \
+  --wheel /absolute/path/authrail-0.2.1-py3-none-any.whl \
   --sidecar /absolute/path/authrail-sidecar
 ```
 
-Verify downloaded candidate checksums first. This installs the wheel in a fresh
-virtual environment, migrates a separate temporary database and checks allowed,
-denied and approved execution with saved continuation recovery. The server also
-checks reviewer-only inbox/email records and duplicate delivery handling. Mail
-and stream transport wake-ups are captured; no provider payment or live email
-is sent. Existing environment files, deployments and data are not used. Node
-and Go are not rerun by this Python-specific check.
+Verify downloaded candidate checksums first. The runner installs the wheel in a
+fresh virtual environment and starts the supplied Sidecar binary. It checks
+allowed and denied execution, approval and resumption in a fresh process, and
+replay protection. It verifies the local effect ledger and the stored start and
+completion receipts. A second check removes Rail read permission and verifies
+that setup hides the reviewed action details.
 
 
 ## Durable approval and configuration renewal
