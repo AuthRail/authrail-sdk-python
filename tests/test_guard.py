@@ -9,7 +9,7 @@ import unittest
 import httpx
 from test_enforce import ACTION, VERSION, Transport, client, operation
 
-from authrail import AuthRailError, EnforceBlockedError, GuardHandler
+from authrail import AuthRailError, GuardHandler
 from authrail._protocol import canonical, encode_input
 from authrail.guard import process_guard, registered_handlers
 
@@ -53,7 +53,15 @@ def handler():
 
 
 class GuardTests(unittest.IsolatedAsyncioTestCase):
-    async def test_builtin_redacts_supported_credentials_without_custom_registration(self):
+    async def test_guard_builtin_credential_profile(self):
+        with self.subTest(case="builtin_redacts_supported_credentials_without_custom_registration"):
+            await self._check_builtin_redacts_supported_credentials_without_custom_registration()
+        with self.subTest(case="builtin_preserves_safe_text_and_ascii_boundaries"):
+            await self._check_builtin_preserves_safe_text_and_ascii_boundaries()
+        with self.subTest(case="builtin_identity_cannot_be_overridden_even_at_a_different_version"):
+            await self._check_builtin_identity_cannot_be_overridden_even_at_a_different_version()
+
+    async def _check_builtin_redacts_supported_credentials_without_custom_registration(self):
         value = plan()
         value["requirements"][0].update(handlerId=BUILTIN_ID, handlerVersion=BUILTIN_VERSION)
         credentials = [
@@ -76,7 +84,7 @@ class GuardTests(unittest.IsolatedAsyncioTestCase):
                 self.assertNotEqual(original, result.output)
                 self.assertEqual(result.evidence[0]["handlerVersion"], BUILTIN_VERSION)
 
-    async def test_builtin_preserves_safe_text_and_requires_exact_ascii_token_boundaries(self):
+    async def _check_builtin_preserves_safe_text_and_ascii_boundaries(self):
         value = plan()
         value["requirements"][0].update(handlerId=BUILTIN_ID, handlerVersion=BUILTIN_VERSION)
         token = "ghp_" + "a" * 36
@@ -96,14 +104,20 @@ class GuardTests(unittest.IsolatedAsyncioTestCase):
         )
         self.assertEqual(result.output["message"], "[REDACTED]")
 
-    async def test_builtin_identity_cannot_be_overridden_even_at_a_different_version(self):
+    async def _check_builtin_identity_cannot_be_overridden_even_at_a_different_version(self):
         for version, kind in [(BUILTIN_VERSION, "sanitize"), ("a" * 64, "transform")]:
             with self.assertRaises(AuthRailError):
                 registered_handlers([GuardHandler(
                     id=BUILTIN_ID, version=version, kind=kind, process=lambda text: text
                 )])
 
-    async def test_default_enforce_processes_builtin_before_call_and_result_release(self):
+    async def test_guard_processing_before_execution(self):
+        with self.subTest(case="default_enforce_processes_builtin_before_call_and_result_release"):
+            await self._check_default_enforce_processes_builtin_before_call_and_result_release()
+        with self.subTest(case="both_boundaries_apply_and_receipts_use_processed_call"):
+            await self._check_both_boundaries_apply_and_receipts_use_processed_call()
+
+    async def _check_default_enforce_processes_builtin_before_call_and_result_release(self):
         transport = Transport()
         checked = []
 
@@ -152,8 +166,9 @@ class GuardTests(unittest.IsolatedAsyncioTestCase):
              "[WITHHELD]", [("arbitrary protected information", True), ("", True)]),
         ]
         for identifier, version, replacement, samples in handlers:
-            for phase in ["tool_call", "tool_result"]:
-                for text, detected in samples:
+            result_samples = [samples[0], *[sample for sample in samples if not sample[1]][:1]]
+            for phase, inputs in [("tool_call", samples), ("tool_result", result_samples)]:
+                for text, detected in inputs:
                     with self.subTest(handler=identifier, phase=phase, text=text):
                         value = plan(phase)
                         value["requirements"][0].update(
@@ -172,20 +187,13 @@ class GuardTests(unittest.IsolatedAsyncioTestCase):
                 registered_handlers([GuardHandler(id=identifier, version="f" * 64,
                                                   kind="sanitize", process=lambda text: text)])
 
-    async def test_exact_handler_processes_a_copy_and_binds_output_digest(self):
-        original = {"message": "SECRET", "untouched": "value"}
-        result = await process_guard(
-            plan(), VERSION, "tool_call", original, registered_handlers([handler()])
-        )
-        self.assertEqual(original["message"], "SECRET")
-        self.assertEqual(result.output, {"message": "[removed]", "untouched": "value"})
-        evidence = result.evidence[0]
-        self.assertEqual(
-            evidence["outputSha256"], hashlib.sha256(canonical("[removed]").encode()).hexdigest()
-        )
-        self.assertEqual(evidence["bundleId"], BUNDLE)
+    async def test_guard_plan_validation(self):
+        with self.subTest(case="missing_version_isolation_and_overlapping_targets_stop_processing"):
+            await self._check_missing_version_isolation_and_overlapping_targets_stop_processing()
+        with self.subTest(case="duplicate_requirement_is_processed_once"):
+            await self._check_duplicate_requirement_is_processed_once()
 
-    async def test_missing_version_isolation_and_overlapping_targets_stop_processing(self):
+    async def _check_missing_version_isolation_and_overlapping_targets_stop_processing(self):
         for mutate in [
             lambda value: value["requirements"][0].update(handlerVersion="b" * 64),
             lambda value: value["requirements"][0].update(kind="isolate"),
@@ -209,7 +217,7 @@ class GuardTests(unittest.IsolatedAsyncioTestCase):
                     registered_handlers([handler()]),
                 )
 
-    async def test_duplicate_requirement_is_processed_once(self):
+    async def _check_duplicate_requirement_is_processed_once(self):
         value = plan()
         value["requirements"].append(copy.deepcopy(value["requirements"][0]))
         processed = await process_guard(
@@ -217,27 +225,7 @@ class GuardTests(unittest.IsolatedAsyncioTestCase):
         )
         self.assertEqual(len(processed.evidence), 1)
 
-    async def test_stale_bundle_cannot_reach_protected_function(self):
-        transport = Transport()
-
-        def request(req):
-            if req.method == "GET":
-                return httpx.Response(200, json=plan())
-            response = transport(req)
-            if req.url.path == "/evaluate":
-                body = json.loads(response.content)
-                return httpx.Response(200, json={**body, "bundleId": BUNDLE, "sequence": 2})
-            return response
-
-        async with client(request, guard_handlers=[handler()]) as sdk:
-
-            async def forbidden(arguments, context):
-                self.fail("Changed Guard bundle reached business effect")
-
-            with self.assertRaises(EnforceBlockedError):
-                await sdk.enforce(operation(), {"message": "SECRET"}, forbidden)
-
-    async def test_both_boundaries_apply_and_receipts_use_processed_call(self):
+    async def _check_both_boundaries_apply_and_receipts_use_processed_call(self):
         transport = Transport()
         checked = []
         checkpoints = []

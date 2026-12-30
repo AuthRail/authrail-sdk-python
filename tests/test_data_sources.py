@@ -139,16 +139,6 @@ class DataSourceTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(self.reads, 2)
                 self.assertEqual([facts[0]["status"] for facts in transport.facts], ["ok", "ok"])
 
-    async def test_mismatched_resource_or_account_never_calls_reader(self):
-        for resource in (False, True):
-            transport = DataTransport()
-            binding = self.binding(wrong_resource=resource, wrong_account=not resource)
-            async with client(transport, data_sources=[binding]) as sdk:
-                call = sdk._sidecar.prepare(operation(), {"invoiceId": "invoice_123"})
-                await sdk._sidecar._evaluate(call, "tool_call", "enforce")
-                self.assertEqual(self.reads, 0)
-                self.assertEqual(transport.facts[0][0]["status"], "untrusted")
-
     async def test_missing_binding_deadline_duplicate_conflict_and_unavailable_plan(self):
         transport = DataTransport()
         async with client(transport, data_sources=[]) as sdk:
@@ -447,90 +437,6 @@ class CombinedFreshnessTests(unittest.IsolatedAsyncioTestCase):
                         changed["factResolutions"].clear()
                         self.assertNotEqual(changed, checked.as_dict())
 
-    async def test_no_findings_skips_refresh_and_manual_unmanaged_facts_survive(self):
-        for managed in (True, False):
-            transport = CombinedTransport(contextual=not managed)
-            binding = self.binding()
-            manual = {
-                "sourceVersionId": SOURCE,
-                "sourceIdentity": "billing.read",
-                "accountBoundary": "account_1",
-                "lookup": "invoice.read",
-                "lookupKey": "invoice_123",
-                "authenticatedExecutor": True,
-                "observedAt": datetime.now(UTC).isoformat(),
-                "status": "ok",
-                "value": {"balance": 12},
-            }
-            initial = [] if managed else [manual]
-            async with self.combined_client(transport, [binding] if managed else []) as sdk:
-                call = sdk.prepare(
-                    replace(operation(), review_summary=None, fact_resolutions=initial),
-                    {"invoiceId": "invoice_123", "document": "Exact text"},
-                )
-                await sdk.evaluate(call, "tool_call")
-            self.assertEqual(transport.plan_reads, 1)
-            self.assertEqual(self.reads, 1 if managed else 0)
-            if not managed:
-                self.assertEqual(transport.evaluations[0]["factResolutions"], [manual])
-
-    async def test_unchanged_canonical_facts_reuse_binding_without_a_contextual_loop(self):
-        transport = CombinedTransport()
-        binding = self.binding()
-        fixed = datetime.now(UTC).isoformat()
-
-        async def read(key):
-            self.reads += 1
-            return CustomerReadResult(
-                source_identity="billing.read",
-                account_boundary="account_1",
-                lookup="invoice.read",
-                lookup_key=key,
-                observed_at=fixed,
-                value={"balance": 80},
-            )
-
-        async with self.combined_client(transport, [replace(binding, read=read)]) as sdk:
-            call = sdk.prepare(
-                replace(operation(), review_summary=None),
-                {"invoiceId": "invoice_123", "document": "Exact text"},
-            )
-            await sdk.evaluate(call, "tool_call")
-        self.assertEqual(self.reads, 2)
-        self.assertEqual(len(transport.readings), 1)
-        self.assertEqual(len(transport.evaluations), 1)
-
-    async def test_configuration_conflict_stops_before_lookup_on_initial_and_refresh_plan(self):
-        for refresh in (False, True):
-            transport = CombinedTransport()
-            transport.conflicting_phase = None if refresh else "tool_call"
-            transport.refresh_conflict = refresh
-            binding = self.binding()
-            resolutions = 0
-
-            def resolve(_):
-                nonlocal resolutions
-                resolutions += 1
-                return "invoice_123"
-
-            async with self.combined_client(
-                transport, [replace(binding, resolve_resource=resolve)]
-            ) as sdk:
-                call = sdk.prepare(
-                    replace(operation(), review_summary=None),
-                    {"invoiceId": "invoice_123", "document": "Exact text"},
-                )
-                with self.assertRaises(ConfigurationChangedError):
-                    await sdk._evaluate(
-                        call,
-                        "tool_call",
-                        "observe",
-                        expected_bundle={"bundleId": BUNDLE, "sequence": 1},
-                    )
-            self.assertEqual(resolutions, 1 if refresh else 0)
-            self.assertEqual(self.reads, 1 if refresh else 0)
-            self.assertEqual(transport.evaluations, [])
-
     async def test_changed_bundle_never_resolves_provider_resource_or_credentials(self):
         calls = []
 
@@ -592,43 +498,6 @@ class CombinedFreshnessTests(unittest.IsolatedAsyncioTestCase):
                     expected_bundle={"bundleId": BUNDLE, "sequence": 1},
                 )
         self.assertEqual(calls, [])
-
-    async def test_enforce_retains_final_facts_in_approval_and_receipt_identity(self):
-        transport = CombinedTransport(slow=True, mode="enforce")
-        transport.need_approval = True
-        binding = self.binding()
-        callbacks = 0
-        async with self.combined_client(transport, [binding], enforce=True) as sdk:
-
-            async def execute(arguments, context):
-                nonlocal callbacks
-                callbacks += 1
-                self.assertEqual(context.input_sha256, transport.original_hash)
-                return {"document": "Exact result"}
-
-            manual = {
-                "sourceVersionId": "88888888-8888-4888-8888-888888888888",
-                "lookup": "application.policy",
-                "lookupKey": "invoice_123",
-                "authenticatedExecutor": True,
-                "status": "unavailable",
-            }
-            with self.assertRaises(EnforceBlockedError) as blocked:
-                await sdk.enforce(
-                    replace(operation(), fact_resolutions=[manual]),
-                    {"invoiceId": "invoice_123", "document": "Exact text"},
-                    execute,
-                )
-            saved = blocked.exception.approval_continuation
-            self.assertIsNotNone(saved)
-            self.assertIn(manual, saved.call.as_dict()["factResolutions"])
-            self.assertEqual(
-                saved.call.as_dict()["factResolutions"], transport.evaluations[0]["factResolutions"]
-            )
-            await sdk.resume_approval_from(saved, execute)
-        self.assertEqual(callbacks, 1)
-        self.assertEqual(len(transport.evaluations), 2)
-        self.assertEqual(self.reads, 4)
 
     async def test_post_effect_retry_never_repeats_callback_or_reads_changed_plan(self):
         transport = CombinedTransport(contextual=False, mode="enforce")

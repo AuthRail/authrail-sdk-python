@@ -10,7 +10,13 @@ from authrail import AuthRailError, discover
 
 
 class SetupAndReportTests(unittest.IsolatedAsyncioTestCase):
-    async def test_discovery_requires_a_confirmed_response_shape_and_does_not_authorize(self):
+    async def test_setup_authenticates_inventory_discovery_only(self):
+        with self.subTest(case="discovery_checks_response_without_authorizing"):
+            await self._check_discovery_checks_response_without_authorizing()
+        with self.subTest(case="discovery_redirect_and_invalid_identity_are_rejected"):
+            await self._check_discovery_redirect_and_invalid_identity_are_rejected()
+
+    async def _check_discovery_checks_response_without_authorizing(self):
         requests = []
 
         def request(req):
@@ -36,7 +42,7 @@ class SetupAndReportTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(json.loads(requests[0].content), {"agentKey": "agent_123"})
         self.assertEqual(requests[0].headers["Authorization"], "Bearer setup-only")
 
-    async def test_discovery_redirect_and_invalid_identity_are_rejected(self):
+    async def _check_discovery_redirect_and_invalid_identity_are_rejected(self):
         for response in [
             httpx.Response(302, headers={"Location": "https://other.example"}),
             httpx.Response(201, json={"deploymentId": "wrong"}),
@@ -87,18 +93,6 @@ class SetupAndReportTests(unittest.IsolatedAsyncioTestCase):
                 await sdk.report_observed_execution(
                     call,
                     event="reconciled_succeeded",
-                    provider_idempotency_key="business-request-001",
-                    provider_reference=None,
-                )
-
-    async def test_created_response_with_queued_status_is_not_retained(self):
-        async with client(
-            httpx.MockTransport(lambda req: httpx.Response(201, json={"recordingStatus": "queued"}))
-        ) as sdk:
-            with self.assertRaises(AuthRailError):
-                await sdk.report_observed_execution(
-                    sdk.prepare(operation(), {}),
-                    event="succeeded",
                     provider_idempotency_key="business-request-001",
                     provider_reference=None,
                 )

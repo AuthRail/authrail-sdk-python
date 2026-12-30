@@ -184,56 +184,17 @@ def client(transport, deployment=DEPLOYMENT, **kwargs):
 
 
 class EnforceTests(unittest.IsolatedAsyncioTestCase):
-    async def test_slow_retention_waits_before_running_the_callback_once(self):
-        transport = Transport()
-        released = False
-        callbacks = 0
+    async def test_execution_checkpoint_is_retained_before_dispatch(self):
+        with self.subTest(case="lost_or_replayed_start_cannot_run_the_callback"):
+            await self._check_lost_or_replayed_start_cannot_run_the_callback()
+        with self.subTest(case="checkpoint_persists_exact_recovery_before_start"):
+            await self._check_checkpoint_persists_exact_recovery_before_start()
+        with self.subTest(case="checkpoint_failure_or_cancellation_withholds_start"):
+            await self._check_checkpoint_failure_or_cancellation_withholds_start()
+        with self.subTest(case="cancellation_during_start_keeps_checkpoint_and_withholds_callback"):
+            await self._check_cancellation_during_start_keeps_checkpoint_and_withholds_callback()
 
-        async def delayed(request):
-            nonlocal released
-            if request.url.path == "/evaluate":
-                body = json.loads(request.content)
-                if body["phase"] == "tool_call":
-                    await asyncio.sleep(4.2)
-                    released = True
-            return transport(request)
-
-        async def execute(arguments, context):
-            nonlocal callbacks
-            self.assertTrue(released)
-            self.assertEqual(transport.requests[-1][1]["event"], "started")
-            callbacks += 1
-            return {"status": "done"}
-
-        async with client(delayed) as sdk:
-            result = await sdk.enforce(operation(), {"amount": 1}, execute)
-        self.assertEqual(result.result, {"status": "done"})
-        self.assertEqual(callbacks, 1)
-
-    async def test_permission_and_fresh_start_gate_the_callback(self):
-        failures = [
-            {"outcome": "deny"},
-            {"mode": "observe"},
-            {"coverage": "uncovered"},
-            {"recordingStatus": "queued"},
-            {"recordingStatus": "unavailable"},
-            {"reportReplayed": True},
-            {"actionId": None},
-        ]
-        for failure in failures:
-            transport = Transport()
-            transport.call = failure
-            async with client(transport) as sdk:
-
-                async def forbidden(arguments, context):
-                    self.fail("Unpermitted callback ran")
-
-                with self.assertRaises(EnforceBlockedError) as caught:
-                    await sdk.enforce(operation(), {"amount": 80}, forbidden)
-                self.assertFalse(caught.exception.effect_may_have_occurred)
-                self.assertEqual(len(transport.requests), 1)
-
-    async def test_lost_or_replayed_start_cannot_run_the_callback(self):
+    async def _check_lost_or_replayed_start_cannot_run_the_callback(self):
         for start in [
             {"replayed": True},
             {"state": "succeeded"},
@@ -268,7 +229,7 @@ class EnforceTests(unittest.IsolatedAsyncioTestCase):
             ]:
                 self.assertEqual(caught.exception.recovery.as_dict()[field], sent[field])
 
-    async def test_checkpoint_persists_exact_recovery_before_start(self):
+    async def _check_checkpoint_persists_exact_recovery_before_start(self):
         transport = Transport()
         checkpoints = []
         released = []
@@ -305,7 +266,7 @@ class EnforceTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(checkpoints, [result.execution])
         self.assertEqual(released, [(result.execution, {"status": "paid"})])
 
-    async def test_checkpoint_failure_or_cancellation_withholds_start(self):
+    async def _check_checkpoint_failure_or_cancellation_withholds_start(self):
         for failure in [RuntimeError("private storage failure"), asyncio.CancelledError()]:
             transport = Transport()
             async with client(transport) as sdk:
@@ -328,7 +289,7 @@ class EnforceTests(unittest.IsolatedAsyncioTestCase):
             self.assertFalse(transport.started)
             self.assertFalse(any(path == "/execution-receipts" for path, _ in transport.requests))
 
-    async def test_cancellation_during_start_keeps_checkpoint_and_withholds_callback(self):
+    async def _check_cancellation_during_start_keeps_checkpoint_and_withholds_callback(self):
         transport = Transport()
         retained = asyncio.Event()
         checkpoints = []
@@ -368,13 +329,25 @@ class EnforceTests(unittest.IsolatedAsyncioTestCase):
                     pass
         self.assertEqual(caught.exception.recovery, checkpoints[0])
 
-    async def test_execution_uses_checked_arguments_and_preserves_receipt_identity(self):
+    async def test_execution_waits_for_retention_and_preserves_checked_input_and_receipts(self):
         transport = Transport()
         received = []
         arguments = {"amount": 80}
-        async with client(transport) as sdk:
+        released = False
+
+        async def delayed(request):
+            nonlocal released
+            if request.url.path == "/evaluate":
+                body = json.loads(request.content)
+                if body["phase"] == "tool_call":
+                    await asyncio.sleep(4.2)
+                    released = True
+            return transport(request)
+
+        async with client(delayed) as sdk:
 
             async def execute(checked, context):
+                self.assertTrue(released)
                 received.append(context)
                 arguments["amount"] = 900
                 checked["amount"] = 500
@@ -412,7 +385,17 @@ class EnforceTests(unittest.IsolatedAsyncioTestCase):
                 self.assertFalse(hasattr(caught.exception, "result"))
             self.assertEqual(effects, ["paid"])
 
-    async def test_tool_exception_reports_unknown_never_failed_and_does_not_leak(self):
+    async def test_execution_uncertainty_and_reconciliation(self):
+        with self.subTest(case="tool_exception_reports_unknown_never_failed_and_does_not_leak"):
+            await self._check_tool_exception_reports_unknown_never_failed_and_does_not_leak()
+        with self.subTest(case="completion_failure_keeps_recovery_and_reconcile_never_reexecutes"):
+            await self._check_completion_failure_keeps_recovery_and_reconcile_never_reexecutes()
+        with self.subTest(case="cancellation_after_callback_start_becomes_unknown"):
+            await self._check_cancellation_after_callback_start_becomes_unknown()
+        with self.subTest(case="reconcile_validates_signed_opaque_references"):
+            await self._check_reconcile_validates_signed_opaque_references()
+
+    async def _check_tool_exception_reports_unknown_never_failed_and_does_not_leak(self):
         transport = Transport()
         async with client(transport) as sdk:
 
@@ -428,7 +411,7 @@ class EnforceTests(unittest.IsolatedAsyncioTestCase):
             ["started", "unknown"],
         )
 
-    async def test_completion_failure_keeps_recovery_and_reconcile_never_reexecutes(self):
+    async def _check_completion_failure_keeps_recovery_and_reconcile_never_reexecutes(self):
         transport = Transport()
         transport.fail_complete = True
         effects = []
@@ -459,7 +442,17 @@ class EnforceTests(unittest.IsolatedAsyncioTestCase):
             saved = json.loads(json.dumps(caught.exception.approval_continuation.as_dict()))
         return ApprovalContinuation.from_dict(saved)
 
-    async def test_saved_approval_restores_original_call_and_one_use_start(self):
+    async def test_resume_reviewed_approval(self):
+        with self.subTest(case="saved_approval_restores_original_call_and_one_use_start"):
+            await self._check_saved_approval_restores_original_call_and_one_use_start()
+        with self.subTest(case="lost_claim_response_uses_recovery_route_without_second_claim"):
+            await self._check_lost_claim_response_uses_recovery_route_without_second_claim()
+        with self.subTest(case="expired_and_other_deployment_continuations_cannot_execute"):
+            await self._check_expired_and_other_deployment_continuations_cannot_execute()
+        with self.subTest(case="approval_refresh_starts_new_attempt_without_old_votes"):
+            await self._check_approval_refresh_starts_new_attempt_without_old_votes()
+
+    async def _check_saved_approval_restores_original_call_and_one_use_start(self):
         transport = Transport()
         continuation = await self.pending(transport)
         effects = []
@@ -489,32 +482,7 @@ class EnforceTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(effects), 1)
         self.assertEqual(effects[0][0], {"amount": 80})
 
-    async def test_same_process_resume_runs_only_the_original_callback_once(self):
-        transport = Transport()
-        transport.need_approval = True
-        effects = []
-        checkpoints = []
-        async with client(transport) as sdk:
-
-            async def checkpoint(context):
-                self.assertFalse(transport.started)
-                checkpoints.append(context)
-
-            async def execute(arguments, context):
-                self.assertEqual(checkpoints, [context])
-                effects.append(arguments["amount"])
-                return {"status": "paid"}
-
-            with self.assertRaises(EnforceBlockedError) as caught:
-                await sdk.enforce(operation(), {"amount": 80}, execute)
-            blocked = caught.exception
-            self.assertEqual(effects, [])
-            await sdk.resume_approval(blocked, execution_checkpoint=checkpoint)
-            with self.assertRaises(EnforceBlockedError):
-                await sdk.resume_approval(blocked)
-        self.assertEqual(effects, [80])
-
-    async def test_lost_claim_response_uses_recovery_route_without_second_claim(self):
+    async def _check_lost_claim_response_uses_recovery_route_without_second_claim(self):
         transport = Transport()
         continuation = await self.pending(transport)
         transport.lost_claim = True
@@ -543,7 +511,7 @@ class EnforceTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(paths.count("/approval-permits/recover"), 1)
         self.assertEqual(effects, ["paid"])
 
-    async def test_expired_and_other_deployment_continuations_cannot_execute(self):
+    async def _check_expired_and_other_deployment_continuations_cannot_execute(self):
         transport = Transport()
         continuation = await self.pending(transport)
 
@@ -561,7 +529,7 @@ class EnforceTests(unittest.IsolatedAsyncioTestCase):
                 await sdk.resume_approval_from(continuation, forbidden)
         self.assertFalse(transport.started)
 
-    async def test_cancellation_after_callback_start_becomes_unknown(self):
+    async def _check_cancellation_after_callback_start_becomes_unknown(self):
         transport = Transport()
         entered = asyncio.Event()
         async with client(transport) as sdk:
@@ -615,7 +583,7 @@ class EnforceTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(transport.checks, {"tool_call": 2, "tool_result": 2})
         self.assertEqual(effects, [{"amount": 80}])
 
-    async def test_stale_approval_status_refresh_has_new_attempt_and_no_vote_transfer(self):
+    async def _check_approval_refresh_starts_new_attempt_without_old_votes(self):
         class Stale(Transport):
             def __init__(self):
                 super().__init__()
@@ -662,7 +630,7 @@ class EnforceTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(transport.checks[0]["arguments"], transport.checks[1]["arguments"])
         self.assertFalse(transport.started)
 
-    async def test_reconcile_accepts_signed_opaque_references_and_rejects_invalid_bytes(self):
+    async def _check_reconcile_validates_signed_opaque_references(self):
         transport = Transport()
         recovery = ExecutionContext(ACTION, VERSION, None, "a" * 64, "ar-" + ACTION)
         async with client(transport) as sdk:

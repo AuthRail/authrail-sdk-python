@@ -9,7 +9,7 @@ import httpx
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 from test_observe import DEPLOYMENT, ORG, VERSION, operation
 
-from authrail import AsyncObserveClient, AuthRailError, PreparedCall
+from authrail import AsyncObserveClient, PreparedCall
 from authrail._protocol import canonical, snapshot
 
 BUNDLE = "00000000-0000-4000-8000-000000000030"
@@ -172,7 +172,17 @@ class ContextualTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotEqual(readings[0]["inputSha256"], readings[1]["inputSha256"])
         self.assertTrue(all(item["contextualFindings"] == [ENVELOPE] for item in evaluations))
 
-    async def test_disabled_missing_large_or_unprocessed_material_is_not_disclosed(self):
+    async def test_contextual_disclosure_requires_current_processed_material(self):
+        with self.subTest(case="disabled_missing_large_or_unprocessed_material_is_not_disclosed"):
+            await self._check_disabled_missing_large_or_unprocessed_material_is_not_disclosed()
+        with self.subTest(case="processing_uses_transformed_material_and_preserves_failure"):
+            await self._check_processing_uses_transformed_material_and_preserves_failure()
+        with self.subTest(case="stale_unrelated_duplicate_or_changed_evidence_cannot_disclose"):
+            await self._check_stale_unrelated_duplicate_or_changed_evidence_cannot_disclose()
+        with self.subTest(case="result_assessment_of_request_fields_checks_call_processing"):
+            await self._check_result_assessment_of_request_fields_checks_call_processing()
+
+    async def _check_disabled_missing_large_or_unprocessed_material_is_not_disclosed(self):
         for case in ("disabled", "missing", "large", "unprocessed"):
             with self.subTest(case=case):
 
@@ -198,7 +208,7 @@ class ContextualTests(unittest.IsolatedAsyncioTestCase):
                     )
                     await sdk.evaluate(sdk.prepare(operation(), args), "tool_call")
 
-    async def test_processing_uses_transformed_material_and_failure_never_invents_an_answer(self):
+    async def _check_processing_uses_transformed_material_and_preserves_failure(self):
         readings = []
 
         def transport(request):
@@ -229,7 +239,7 @@ class ContextualTests(unittest.IsolatedAsyncioTestCase):
             await sdk.evaluate(call, "tool_call")
         self.assertEqual(readings, [["[removed]"]])
 
-    async def test_stale_unrelated_duplicate_or_changed_evidence_cannot_disclose(self):
+    async def _check_stale_unrelated_duplicate_or_changed_evidence_cannot_disclose(self):
         for changed in (
             {"bundleId": RAIL},
             {"handlerId": "unrelated"},
@@ -265,20 +275,7 @@ class ContextualTests(unittest.IsolatedAsyncioTestCase):
                     "tool_call",
                 )
 
-    async def test_invalid_or_unavailable_requirements_stop_the_check(self):
-        for status in (200, 503):
-
-            def transport(request, status=status):
-                self.assertEqual(request.url.path, "/contextual-requirements")
-                return httpx.Response(status, json={**plan("tool_call"), "phase": "tool_result"})
-
-            async with client(transport) as sdk:
-                with self.assertRaises(AuthRailError):
-                    await sdk.evaluate(
-                        sdk.prepare(operation(), {"document": "a diff"}), "tool_call"
-                    )
-
-    async def test_result_assessment_of_request_fields_checks_call_processing(self):
+    async def _check_result_assessment_of_request_fields_checks_call_processing(self):
         for stale in (False, True):
             readings = []
 

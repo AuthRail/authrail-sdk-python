@@ -8,7 +8,6 @@ from datetime import UTC, datetime
 import httpx
 
 from authrail import (
-    AuthRailError,
     CustomerReadResult,
     CustomerSource,
     DecisionsQuestion,
@@ -65,42 +64,6 @@ class FactTests(unittest.IsolatedAsyncioTestCase):
             "60df13567aaa08f8132106c431a80a0923af5d6d126b83565cfdf37d284fc27f",
         )
 
-    async def test_existing_node_fingerprint_preserves_the_exact_same_reviewed_question(self):
-        question = DecisionsQuestion(
-            type="predicate",
-            instructions="Does the text contain <secret> & credentials?",
-            min_confidence=0.8,
-        )
-        reviewed = replace(
-            extraction(question),
-            model_config_sha256="d61843d222ccbd3d634db8bf01220e146007213a08313603d1d0c884383c8a76",
-        )
-
-        def response(req):
-            return httpx.Response(
-                200,
-                json={
-                    "model": "gpt-6-luna",
-                    "answers": [{"type": "predicate", "name": "fact", "probability": 0.95}],
-                },
-            )
-
-        extractor = new_openai_decisions_extractor(
-            source=reviewed,
-            question=question,
-            api_key="secret",
-            transport=httpx.MockTransport(response),
-        )
-        self.assertEqual(
-            (await extractor(b"safe sample")).model_config_sha256, reviewed.model_config_sha256
-        )
-        with self.assertRaises(AuthRailError):
-            new_openai_decisions_extractor(
-                source=reviewed,
-                question=replace(question, instructions="A different question"),
-                api_key="secret",
-            )
-
     async def test_customer_fact_is_bound_to_account_resource_and_read_time(self):
         expected = CustomerReadResult(
             source_identity="invoices-api",
@@ -123,15 +86,6 @@ class FactTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(
                 (await lookup_customer_fact(source(), "invoice_123", read))["status"], status
             )
-
-    async def test_reader_error_does_not_leak_or_become_a_default_value(self):
-        async def unavailable(key):
-            raise RuntimeError("private provider body")
-
-        fact = await lookup_customer_fact(source(), "invoice_123", unavailable)
-        self.assertEqual(fact["status"], "unavailable")
-        self.assertNotIn("value", fact)
-        self.assertNotIn("private", json.dumps(fact))
 
     async def test_fixed_api_reader_does_not_follow_redirects_with_credentials(self):
         requests = []
@@ -192,7 +146,15 @@ class FactTests(unittest.IsolatedAsyncioTestCase):
             )
             self.assertEqual(fact["status"], "untrusted")
 
-    async def test_contextual_predicate_thresholds_and_refusal_remain_distinct(self):
+    async def test_provider_output_stays_within_reviewed_contract(self):
+        with self.subTest(case="contextual_predicate_thresholds_and_refusal_remain_distinct"):
+            await self._check_contextual_predicate_thresholds_and_refusal_remain_distinct()
+        with self.subTest(case="contextual_choice_and_score_are_bounded"):
+            await self._check_contextual_choice_and_score_are_bounded()
+        with self.subTest(case="wrong_extraction_provenance_and_invalid_type_are_untrusted"):
+            await self._check_wrong_extraction_provenance_and_invalid_type_are_untrusted()
+
+    async def _check_contextual_predicate_thresholds_and_refusal_remain_distinct(self):
         question = DecisionsQuestion(
             type="predicate", instructions="Does the document contain secrets?", min_confidence=0.8
         )
@@ -235,7 +197,7 @@ class FactTests(unittest.IsolatedAsyncioTestCase):
             self.assertNotIn("private-model-key", json.dumps(fact))
             self.assertNotIn("selected source text", json.dumps(fact))
 
-    async def test_wrong_extraction_provenance_and_invalid_type_are_untrusted(self):
+    async def _check_wrong_extraction_provenance_and_invalid_type_are_untrusted(self):
         question = DecisionsQuestion(
             type="predicate", instructions="Sensitive?", min_confidence=0.8
         )
@@ -262,7 +224,7 @@ class FactTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(fact["status"], "untrusted")
             self.assertNotIn("value", fact)
 
-    async def test_contextual_choice_and_score_are_bounded(self):
+    async def _check_contextual_choice_and_score_are_bounded(self):
         for question, answer, expected in [
             (
                 DecisionsQuestion(

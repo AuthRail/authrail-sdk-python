@@ -135,7 +135,15 @@ class ProtocolTests(unittest.TestCase):
 
 
 class ObserveTests(unittest.IsolatedAsyncioTestCase):
-    async def test_bounded_arguments_and_result_fit_evaluation_envelope(self):
+    async def test_advisory_http_response_boundaries(self):
+        with self.subTest(case="redirect_does_not_forward_adapter_credential"):
+            await self._check_redirect_does_not_forward_adapter_credential()
+        with self.subTest(case="oversized_or_duplicate_json_response_is_rejected"):
+            await self._check_oversized_or_duplicate_json_response_is_rejected()
+        with self.subTest(case="bounded_arguments_and_result_fit_evaluation_envelope"):
+            await self._check_bounded_arguments_and_result_fit_evaluation_envelope()
+
+    async def _check_bounded_arguments_and_result_fit_evaluation_envelope(self):
         value = {"value": "x" * (64 * 1024 - len(b'{"value":""}'))}
         requests = []
 
@@ -181,7 +189,15 @@ class ObserveTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual([v["arguments"] for v in seen], [{"amount": 40}, {"amount": 40}])
             self.assertEqual(seen[0]["requestId"], seen[1]["requestId"])
 
-    async def test_network_failure_does_not_replace_tool_result(self):
+    async def test_observe_preserves_callers_result_on_unavailable_checks(self):
+        with self.subTest(case="network_failure_does_not_replace_tool_result"):
+            await self._check_network_failure_does_not_replace_tool_result()
+        with self.subTest(case="invalid_context_is_visible_but_tool_runs_once"):
+            await self._check_invalid_context_is_visible_but_tool_runs_once()
+        with self.subTest(case="wrong_mode_request_and_enforcement_claims_are_rejected"):
+            await self._check_wrong_mode_request_and_enforcement_claims_are_rejected()
+
+    async def _check_network_failure_does_not_replace_tool_result(self):
         async def transport(request):
             raise httpx.ConnectError("private provider detail", request=request)
 
@@ -196,7 +212,13 @@ class ObserveTests(unittest.IsolatedAsyncioTestCase):
             self.assertIsNone(observed.call_decision)
             self.assertNotIn("private", str(observed.call_error))
 
-    async def test_original_tool_exception_is_preserved_without_result_check(self):
+    async def test_observe_keeps_failed_and_cancelled_tools_out_of_result_checks(self):
+        with self.subTest(case="original_tool_exception_is_preserved_without_result_check"):
+            await self._check_original_tool_exception_is_preserved_without_result_check()
+        with self.subTest(case="cancelled_tool_never_produces_a_result_decision"):
+            await self._check_cancelled_tool_never_produces_a_result_decision()
+
+    async def _check_original_tool_exception_is_preserved_without_result_check(self):
         seen = []
 
         def transport(request):
@@ -217,7 +239,7 @@ class ObserveTests(unittest.IsolatedAsyncioTestCase):
             self.assertIsNone(observed.result_decision)
             self.assertEqual(seen, ["tool_call"])
 
-    async def test_invalid_context_is_visible_but_tool_runs_once(self):
+    async def _check_invalid_context_is_visible_but_tool_runs_once(self):
         effects = []
 
         def forbidden(request):
@@ -234,14 +256,14 @@ class ObserveTests(unittest.IsolatedAsyncioTestCase):
             self.assertIsNotNone((await run.observation).call_error)
             self.assertEqual(effects, ["ran"])
 
-    async def test_wrong_mode_request_and_enforcement_claims_are_rejected(self):
+    async def _check_wrong_mode_request_and_enforcement_claims_are_rejected(self):
         for changes in [{"mode": "enforce"}, {"requestId": VERSION}, {"enforced": True}]:
             transport = httpx.MockTransport(lambda req, values=changes: decision(req, **values))
             async with client(transport) as sdk:
                 with self.assertRaises(AuthRailError):
                     await sdk.evaluate(sdk.prepare(operation(), {}), "tool_call")
 
-    async def test_redirect_does_not_forward_adapter_credential(self):
+    async def _check_redirect_does_not_forward_adapter_credential(self):
         destinations = []
 
         def transport(request):
@@ -253,7 +275,7 @@ class ObserveTests(unittest.IsolatedAsyncioTestCase):
                 await sdk.evaluate(sdk.prepare(operation(), {}), "tool_call")
         self.assertEqual(destinations, ["http://127.0.0.1:7078/evaluate"])
 
-    async def test_oversized_or_duplicate_json_response_is_rejected(self):
+    async def _check_oversized_or_duplicate_json_response_is_rejected(self):
         for body in [
             b'{"requestId":"a","requestId":"b"}',
             b"x" * (128 * 1024 + 1),
@@ -266,7 +288,7 @@ class ObserveTests(unittest.IsolatedAsyncioTestCase):
                 with self.assertRaises(AuthRailError):
                     await sdk.evaluate(sdk.prepare(operation(), {}), "tool_call")
 
-    async def test_cancelled_tool_never_produces_a_result_decision(self):
+    async def _check_cancelled_tool_never_produces_a_result_decision(self):
         async with client(httpx.MockTransport(decision)) as sdk:
             started = asyncio.Event()
 

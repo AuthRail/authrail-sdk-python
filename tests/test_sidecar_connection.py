@@ -83,7 +83,15 @@ class SidecarConnectionTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(enforce._organisation_id, ORG)
             self.assertEqual(enforce._deployment_id, DEPLOYMENT)
 
-    async def test_connect_rejects_unavailable_expired_or_malformed_identity(self):
+    async def test_sidecar_connection_failure_boundary(self):
+        with self.subTest(case="connect_rejects_unavailable_expired_or_malformed_identity"):
+            await self._check_connect_rejects_unavailable_expired_or_malformed_identity()
+        with self.subTest(case="connect_does_not_send_credentials_to_an_external_address"):
+            await self._check_connect_does_not_send_credentials_to_an_external_address()
+        with self.subTest(case="failed_connection_closes_its_http_transport"):
+            await self._check_failed_connection_closes_its_http_transport()
+
+    async def _check_connect_rejects_unavailable_expired_or_malformed_identity(self):
         responses = [
             httpx.Response(302, headers={"Location": "https://example.com"}),
             httpx.Response(200, json=identity() | {"organisationId": "wrong"}),
@@ -95,7 +103,7 @@ class SidecarConnectionTests(unittest.IsolatedAsyncioTestCase):
             with self.subTest(status=response.status_code), self.assertRaises(AuthRailError):
                 await AsyncObserveClient.connect(**config(lambda request, r=response: r))
 
-    async def test_connect_does_not_send_credentials_to_an_external_address(self):
+    async def _check_connect_does_not_send_credentials_to_an_external_address(self):
         requests = []
         values = config(lambda request: requests.append(request))
         values["sidecar_url"] = "https://example.com"
@@ -103,7 +111,7 @@ class SidecarConnectionTests(unittest.IsolatedAsyncioTestCase):
             await AsyncObserveClient.connect(**values)
         self.assertEqual(requests, [])
 
-    async def test_failed_connection_closes_its_http_transport(self):
+    async def _check_failed_connection_closes_its_http_transport(self):
         class RejectedConnection(httpx.AsyncBaseTransport):
             closed = False
 
