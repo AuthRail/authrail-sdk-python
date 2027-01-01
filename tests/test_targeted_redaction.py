@@ -13,13 +13,7 @@ class TargetedRedactionTests(unittest.TestCase):
         cases = json.loads(
             (Path(__file__).parent / "fixtures/targeted-redaction-v2.json").read_text()
         )
-        handlers = registered_handlers(None)
-        for item in cases:
-            key = f"authrail_redact_text_v2_{item['mask']}"
-            handler = handlers[(key, VERSIONS[key], "sanitize")]
-            assert handler.process(item["text"]) == item["expected"]
-            with self.assertRaises(AuthRailError):
-                registered_handlers([handler])
+        self._check_redaction(cases, "v2", VERSIONS)
 
     def test_expanded_targeted_redaction_preserves_surrounding_text(self):
         cases = json.loads(
@@ -32,10 +26,16 @@ class TargetedRedactionTests(unittest.TestCase):
                 "expected": "Before [REDACTED] after",
             }
         )
+        self._check_redaction(cases, "v3", VERSIONS_V3)
+
+    def _check_redaction(self, cases, version, versions):
         handlers = registered_handlers(None)
+        checked = set()
         for item in cases:
-            key = f"authrail_redact_text_v3_{item['mask']}"
-            handler = handlers[(key, VERSIONS_V3[key], "sanitize")]
-            assert handler.process(item["text"]) == item["expected"]
-            with self.assertRaises(AuthRailError):
-                registered_handlers([handler])
+            key = f"authrail_redact_text_{version}_{item['mask']}"
+            handler = handlers[(key, versions[key], "sanitize")]
+            self.assertEqual(handler.process(item["text"]), item["expected"])
+            if key not in checked:
+                with self.assertRaises(AuthRailError):
+                    registered_handlers([handler])
+                checked.add(key)
